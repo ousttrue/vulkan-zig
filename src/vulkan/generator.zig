@@ -114,6 +114,8 @@ const EnumFieldMerger = struct {
 };
 
 pub const Generator = struct {
+    allocator: std.mem.Allocator,
+    tags: [][]const u8,
     arena: std.heap.ArenaAllocator,
     registry: reg.Registry,
     have_video: bool,
@@ -123,9 +125,12 @@ pub const Generator = struct {
 
         const tags = try allocator.alloc([]const u8, result.registry.tags.len);
         for (tags, result.registry.tags) |*tag, registry_tag| tag.* = registry_tag.name;
+
         id_render.init(allocator, tags);
 
         return Generator{
+            .allocator = allocator,
+            .tags = tags,
             .arena = result.arena,
             .registry = result.registry,
             .have_video = maybe_video_spec != null,
@@ -133,7 +138,9 @@ pub const Generator = struct {
     }
 
     fn deinit(self: Generator) void {
+        self.allocator.free(self.tags);
         self.arena.deinit();
+        id_render.deinit();
     }
 
     fn stripFlagBits(name: []const u8) []const u8 {
@@ -185,8 +192,8 @@ pub const Generator = struct {
         self.registry.decls.len = i;
     }
 
-    fn render(self: *Generator) !std.BufMap {
-        return try renderRegistry(self.arena.allocator(), &self.registry, self.have_video);
+    fn render(self: *Generator, map: *std.BufMap, root_file_name: []const u8) !void {
+        try renderRegistry(self.arena.allocator(), &self.registry, self.have_video, map, root_file_name);
     }
 };
 
@@ -200,10 +207,12 @@ pub const Api = reg.Api;
 /// directly. `api` is the API to generate the bindings for, usually `.vulkan`.
 pub fn generate(
     allocator: Allocator,
+    map: *std.BufMap,
     api: Api,
     spec_xml: []const u8,
     maybe_video_spec_xml: ?[]const u8,
-) !std.BufMap {
+    root_file_name: []const u8,
+) !void {
     const spec = xml.parse(allocator, spec_xml) catch |err| switch (err) {
         error.InvalidDocument,
         error.UnexpectedEof,
@@ -258,7 +267,7 @@ pub fn generate(
 
     try gen.mergeEnumFields();
     try gen.fixupBitFlags();
-    return gen.render() catch |err| switch (err) {
+    gen.render(map, root_file_name) catch |err| switch (err) {
         error.InvalidApiConstant,
         error.InvalidConstantExpr,
         error.InvalidRegistry,

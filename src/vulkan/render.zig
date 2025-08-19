@@ -2040,11 +2040,17 @@ pub fn render(
     allocator: Allocator,
     registry: *const reg.Registry,
     have_video: bool,
-) !std.BufMap {
-    var self = try Self.init(allocator, registry, have_video);
+    map: *std.BufMap,
+    root_file_name: []const u8,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const local_allocator = arena.allocator();
+
+    var self = try Self.init(local_allocator, registry, have_video);
     defer self.deinit();
 
-    var out_buffer = std.ArrayList(u8).init(allocator);
+    var out_buffer = std.ArrayList(u8).init(local_allocator);
     const writer = out_buffer.writer();
 
     try writer.writeAll(preamble);
@@ -2069,7 +2075,6 @@ pub fn render(
     try renderWrappers(&self, writer);
     try renderProxies(&self, writer);
 
-    var map = std.BufMap.init(allocator);
-    map.put("root.zig", out_buffer.items) catch @panic("oom");
-    return map;
+    // var map = std.BufMap.init(allocator);
+    map.put(root_file_name, out_buffer.items) catch @panic("oom");
 }

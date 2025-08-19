@@ -23,9 +23,9 @@ fn reportParseErrors(tree: std.zig.Ast) !void {
 }
 
 pub fn main() !void {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
+    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
 
     var args = std.process.argsWithAllocator(allocator) catch |err| switch (err) {
         error.OutOfMemory => @panic("OOM"),
@@ -86,71 +86,92 @@ pub fn main() !void {
         }
     }
 
-    const xml_path = maybe_xml_path orelse {
+    const xml_path = try allocator.dupe(u8, maybe_xml_path orelse {
         invalidUsage(prog_name, "missing required argument <spec xml path>", .{});
-    };
+    });
+    defer allocator.free(xml_path);
 
-    const out_path = maybe_out_path orelse {
+    const out_path = try allocator.dupe(u8, maybe_out_path orelse {
         invalidUsage(prog_name, "missing required argument <output zig source>", .{});
-    };
+    });
+    defer allocator.free(out_path);
+
+    args.deinit();
 
     const cwd = std.fs.cwd();
-    const xml_src = cwd.readFileAlloc(allocator, xml_path, std.math.maxInt(usize)) catch |err| {
-        std.log.err("failed to open input file '{s}' ({s})", .{ xml_path, @errorName(err) });
-        std.process.exit(1);
-    };
-
-    const maybe_video_xml_src = if (maybe_video_xml_path) |video_xml_path|
-        cwd.readFileAlloc(allocator, video_xml_path, std.math.maxInt(usize)) catch |err| {
-            std.log.err("failed to open input file '{s}' ({s})", .{ video_xml_path, @errorName(err) });
+    var map = std.BufMap.init(allocator);
+    defer map.deinit();
+    {
+        const xml_src = cwd.readFileAlloc(allocator, xml_path, std.math.maxInt(usize)) catch |err| {
+            std.log.err("failed to open input file '{s}' ({s})", .{ xml_path, @errorName(err) });
             std.process.exit(1);
+        };
+
+        const maybe_video_xml_src = if (maybe_video_xml_path) |video_xml_path|
+            cwd.readFileAlloc(allocator, video_xml_path, std.math.maxInt(usize)) catch |err| {
+                std.log.err("failed to open input file '{s}' ({s})", .{ video_xml_path, @errorName(err) });
+                std.process.exit(1);
+            }
+        else
+            null;
+
+        defer {
+            allocator.free(xml_src);
+            if (maybe_video_xml_src) |video_xml_src| {
+                allocator.free(video_xml_src);
+            }
         }
-    else
-        null;
 
-    const map = generator.generate(
-        allocator,
-        api,
-        xml_src,
-        maybe_video_xml_src,
-    ) catch |err| switch (err) {
-        error.InvalidXml => {
-            std.log.err("invalid vulkan registry - invalid xml", .{});
-            std.log.err("please check that the correct vk.xml file is passed", .{});
-            std.process.exit(1);
-        },
-        error.InvalidRegistry => {
-            std.log.err("invalid vulkan registry - registry is valid xml but contents are invalid", .{});
-            std.log.err("please check that the correct vk.xml file is passed", .{});
-            std.process.exit(1);
-        },
-        error.UnhandledBitfieldStruct => {
-            std.log.err("unhandled struct with bit fields detected in vk.xml", .{});
-            std.log.err("this is a bug in vulkan-zig", .{});
-            std.log.err("please make a bug report at https://github.com/Snektron/vulkan-zig/issues/", .{});
-            std.process.exit(1);
-        },
-        error.OutOfMemory => @panic("oom"),
-    };
+        generator.generate(
+            allocator,
+            &map,
+            api,
+            xml_src,
+            maybe_video_xml_src,
+            std.fs.path.basename(out_path),
+        ) catch |err| switch (err) {
+            error.InvalidXml => {
+                std.log.err("invalid vulkan registry - invalid xml", .{});
+                std.log.err("please check that the correct vk.xml file is passed", .{});
+                std.process.exit(1);
+            },
+            error.InvalidRegistry => {
+                std.log.err("invalid vulkan registry - registry is valid xml but contents are invalid", .{});
+                std.log.err("please check that the correct vk.xml file is passed", .{});
+                std.process.exit(1);
+            },
+            error.UnhandledBitfieldStruct => {
+                std.log.err("unhandled struct with bit fields detected in vk.xml", .{});
+                std.log.err("this is a bug in vulkan-zig", .{});
+                std.log.err("please make a bug report at https://github.com/Snektron/vulkan-zig/issues/", .{});
+                std.process.exit(1);
+            },
+            error.OutOfMemory => @panic("oom"),
+        };
+    }
 
-    const out_buffer = map.get("root.zig") orelse @panic("oom");
-    const src = std.mem.concatWithSentinel(std.heap.page_allocator, u8, &.{out_buffer}, 0) catch @panic("oom");
-    defer std.heap.page_allocator.free(src);
-    try writeBuffer(allocator, debug, cwd, out_path, src);
+    var it = map.iterator();
+    const out_dir = if (std.fs.path.dirname(out_path)) |dir| try std.fs.openDirAbsolute(dir, .{}) else cwd;
+    while (it.next()) |entry| {
+        const src = try allocator.dupeZ(u8, entry.value_ptr.*);
+        defer allocator.free(src);
+        try writeBuffer(allocator, debug, out_dir, entry.key_ptr.*, src);
+    }
 }
 
 fn writeBuffer(
     allocator: std.mem.Allocator,
     debug: bool,
-    cwd: std.fs.Dir,
+    out_dir: std.fs.Dir,
     out_path: []const u8,
     src: [:0]const u8,
 ) !void {
-    std.log.debug("{s}", .{out_path});
+    std.log.debug("writeBuffer: {s}", .{ out_path });
 
-    const tree = std.zig.Ast.parse(allocator, src, .zig) catch |err| switch (err) {
+    var tree = std.zig.Ast.parse(allocator, src, .zig) catch |err| switch (err) {
         error.OutOfMemory => @panic("oom"),
     };
+    defer tree.deinit(allocator);
 
     const formatted = if (tree.errors.len > 0) blk: {
         std.log.err("generated invalid zig code", .{});
@@ -170,15 +191,16 @@ fn writeBuffer(
     } else tree.render(allocator) catch |err| switch (err) {
         error.OutOfMemory => @panic("oom"),
     };
+    defer allocator.free(formatted);
 
     if (std.fs.path.dirname(out_path)) |dir| {
-        cwd.makePath(dir) catch |err| {
+        out_dir.makePath(dir) catch |err| {
             std.log.err("failed to create output directory '{s}' ({s})", .{ dir, @errorName(err) });
             std.process.exit(1);
         };
     }
 
-    cwd.writeFile(.{
+    out_dir.writeFile(.{
         .sub_path = out_path,
         .data = formatted,
     }) catch |err| {
