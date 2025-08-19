@@ -335,1808 +335,1706 @@ pub fn trimVkNamespace(id: []const u8) []const u8 {
     return id;
 }
 
-pub const Renderer = struct {
-    const Self = @This();
-    const RenderTypeInfoError = std.fmt.ParseIntError || error{ OutOfMemory, InvalidRegistry };
+const RenderTypeInfoError = std.fmt.ParseIntError || error{ OutOfMemory, InvalidRegistry };
 
-    const BitflagName = struct {
-        /// Name without FlagBits, so VkSurfaceTransformFlagBitsKHR
-        /// becomes VkSurfaceTransform
-        base_name: []const u8,
+const BitflagName = struct {
+    /// Name without FlagBits, so VkSurfaceTransformFlagBitsKHR
+    /// becomes VkSurfaceTransform
+    base_name: []const u8,
 
-        /// Optional flag bits revision, used in places like VkAccessFlagBits2KHR
-        revision: ?[]const u8,
+    /// Optional flag bits revision, used in places like VkAccessFlagBits2KHR
+    revision: ?[]const u8,
 
-        /// Optional tag of the flag
-        tag: ?[]const u8,
+    /// Optional tag of the flag
+    tag: ?[]const u8,
+};
+
+const ParamType = enum {
+    in_pointer,
+    out_pointer,
+    in_out_pointer,
+    bitflags,
+    mut_buffer_len,
+    buffer_len,
+    dispatch_handle,
+    other,
+};
+
+const ReturnValue = struct {
+    name: []const u8,
+    return_value_type: reg.TypeInfo,
+    origin: enum {
+        parameter,
+        inner_return_value,
+    },
+};
+
+fn writeIdentifier(writer: anytype, id: []const u8) !void {
+    try id_render.writeIdentifier(writer, id);
+}
+
+fn writeIdentifierWithCase(writer: std.ArrayList(u8).Writer, case: CaseStyle, id: []const u8) !void {
+    try id_render.renderWithCase(writer, case, id);
+}
+
+fn writeIdentifierFmt(writer: std.ArrayList(u8).Writer, comptime fmt: []const u8, args: anytype) !void {
+    try id_render.renderFmt(writer, fmt, args);
+}
+
+fn extractEnumFieldName(enum_name: []const u8, field_name: []const u8) ![]const u8 {
+    const adjusted_enum_name = id_render.stripAuthorTag(enum_name);
+
+    var enum_it = id_render.SegmentIterator.init(adjusted_enum_name);
+    var field_it = id_render.SegmentIterator.init(field_name);
+
+    while (true) {
+        const rest = field_it.rest();
+        const field_segment = field_it.next() orelse return error.InvalidRegistry;
+        const enum_segment = enum_it.next() orelse return rest;
+
+        if (!eqlIgnoreCase(enum_segment, field_segment)) {
+            return rest;
+        }
+    }
+}
+
+fn extractBitflagFieldName(bitflag_name: BitflagName, field_name: []const u8) ![]const u8 {
+    var flag_it = id_render.SegmentIterator.init(bitflag_name.base_name);
+    var field_it = id_render.SegmentIterator.init(field_name);
+
+    while (true) {
+        const rest = field_it.rest();
+        const field_segment = field_it.next() orelse return error.InvalidRegistry;
+        const flag_segment = flag_it.next() orelse {
+            if (bitflag_name.revision) |revision| {
+                if (mem.eql(u8, revision, field_segment))
+                    return field_it.rest();
+            }
+
+            return rest;
+        };
+
+        if (!eqlIgnoreCase(flag_segment, field_segment)) {
+            return rest;
+        }
+    }
+}
+
+fn extractBitflagName(name: []const u8) !?BitflagName {
+    const tag = id_render.getAuthorTag(name);
+    const tagless_name = if (tag) |tag_name| name[0 .. name.len - tag_name.len] else name;
+
+    // Strip out the "version" number of a bitflag, like VkAccessFlagBits2KHR.
+    const base_name = std.mem.trimRight(u8, tagless_name, "0123456789");
+
+    const maybe_flag_bits_index = mem.lastIndexOf(u8, base_name, "FlagBits");
+    if (maybe_flag_bits_index == null) {
+        return null;
+    } else if (maybe_flag_bits_index != base_name.len - "FlagBits".len) {
+        // It is unlikely that a type that is not a flag bit would contain FlagBits,
+        // and more likely that we have missed something if FlagBits isn't the last
+        // part of base_name
+        return error.InvalidRegistry;
+    }
+
+    return BitflagName{
+        .base_name = base_name[0 .. base_name.len - "FlagBits".len],
+        .revision = if (base_name.len != tagless_name.len) tagless_name[base_name.len..] else null,
+        .tag = tag,
     };
+}
 
-    const ParamType = enum {
-        in_pointer,
-        out_pointer,
-        in_out_pointer,
-        bitflags,
-        mut_buffer_len,
-        buffer_len,
-        dispatch_handle,
-        other,
-    };
+fn isFlags(name: []const u8) bool {
+    const tag = id_render.getAuthorTag(name);
+    const tagless_name = if (tag) |tag_name| name[0 .. name.len - tag_name.len] else name;
+    const base_name = std.mem.trimRight(u8, tagless_name, "0123456789");
+    return mem.endsWith(u8, base_name, "Flags");
+}
 
-    const ReturnValue = struct {
-        name: []const u8,
-        return_value_type: reg.TypeInfo,
-        origin: enum {
-            parameter,
-            inner_return_value,
-        },
-    };
+const Self = @import("RenderContext.zig");
 
-    allocator: Allocator,
-    registry: *const reg.Registry,
-    decls_by_name: std.StringArrayHashMap(reg.DeclarationType),
-    structure_types: std.StringHashMap(void),
-    have_video: bool,
+fn isInOutPointer(self: *const Self, ptr: reg.Pointer) !bool {
+    if (ptr.child.* != .name) {
+        return false;
+    }
 
-    fn init(
-        allocator: Allocator,
-        registry: *const reg.Registry,
-        have_video: bool,
-    ) !Self {
-        var decls_by_name = std.StringArrayHashMap(reg.DeclarationType).init(allocator);
-        errdefer decls_by_name.deinit();
+    const decl = self.resolveDeclaration(ptr.child.name) orelse return error.InvalidRegistry;
+    if (decl != .container) {
+        return false;
+    }
 
-        for (registry.decls) |*decl| {
-            const result = try decls_by_name.getOrPut(decl.name);
-            if (result.found_existing) {
-                // Allow overriding 'foreign' types. These are for example the Vulkan Video types
-                // declared as foreign type in the vk.xml, then defined in video.xml. Sometimes
-                // this also includes types like uint32_t, for these we don't really care.
-                // Just make sure to keep the non-foreign variant.
-                if (result.value_ptr.* == .foreign) {
-                    result.value_ptr.* = decl.decl_type;
-                } else if (decl.decl_type == .foreign) {
-                    // Foreign type trying to override a non-foreign one. Just keep the current
-                    // one, and don't generate an error.
-                } else {
-                    std.log.err("duplicate registry entry '{s}'", .{decl.name});
+    const container = decl.container;
+    if (container.is_union) {
+        return false;
+    }
+
+    for (container.fields) |field| {
+        if (mem.eql(u8, field.name, "pNext")) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+fn classifyParam(self: *const Self, param: reg.Command.Param) !ParamType {
+    switch (param.param_type) {
+        .pointer => |ptr| {
+            if (param.is_buffer_len) {
+                if (ptr.is_const or ptr.is_optional) {
                     return error.InvalidRegistry;
                 }
-            } else {
-                result.value_ptr.* = decl.decl_type;
-            }
-        }
 
-        const vk_structure_type_decl = decls_by_name.get("VkStructureType") orelse return error.InvalidRegistry;
-        const vk_structure_type = switch (vk_structure_type_decl) {
-            .enumeration => |e| e,
-            else => return error.InvalidRegistry,
-        };
-        var structure_types = std.StringHashMap(void).init(allocator);
-        errdefer structure_types.deinit();
-
-        for (vk_structure_type.fields) |field| {
-            try structure_types.put(field.name, {});
-        }
-
-        return Self{
-            .allocator = allocator,
-            .registry = registry,
-            .decls_by_name = decls_by_name,
-            .structure_types = structure_types,
-            .have_video = have_video,
-        };
-    }
-
-    fn deinit(self: *Self) void {
-        self.decls_by_name.deinit();
-    }
-
-    fn writeIdentifier(writer: anytype, id: []const u8) !void {
-        try id_render.writeIdentifier(writer, id);
-    }
-
-    fn writeIdentifierWithCase(writer: std.ArrayList(u8).Writer, case: CaseStyle, id: []const u8) !void {
-        try id_render.renderWithCase(writer, case, id);
-    }
-
-    fn writeIdentifierFmt(writer: std.ArrayList(u8).Writer, comptime fmt: []const u8, args: anytype) !void {
-        try id_render.renderFmt(writer, fmt, args);
-    }
-
-    fn extractEnumFieldName(enum_name: []const u8, field_name: []const u8) ![]const u8 {
-        const adjusted_enum_name = id_render.stripAuthorTag(enum_name);
-
-        var enum_it = id_render.SegmentIterator.init(adjusted_enum_name);
-        var field_it = id_render.SegmentIterator.init(field_name);
-
-        while (true) {
-            const rest = field_it.rest();
-            const field_segment = field_it.next() orelse return error.InvalidRegistry;
-            const enum_segment = enum_it.next() orelse return rest;
-
-            if (!eqlIgnoreCase(enum_segment, field_segment)) {
-                return rest;
-            }
-        }
-    }
-
-    fn extractBitflagFieldName(bitflag_name: BitflagName, field_name: []const u8) ![]const u8 {
-        var flag_it = id_render.SegmentIterator.init(bitflag_name.base_name);
-        var field_it = id_render.SegmentIterator.init(field_name);
-
-        while (true) {
-            const rest = field_it.rest();
-            const field_segment = field_it.next() orelse return error.InvalidRegistry;
-            const flag_segment = flag_it.next() orelse {
-                if (bitflag_name.revision) |revision| {
-                    if (mem.eql(u8, revision, field_segment))
-                        return field_it.rest();
-                }
-
-                return rest;
-            };
-
-            if (!eqlIgnoreCase(flag_segment, field_segment)) {
-                return rest;
-            }
-        }
-    }
-
-    fn extractBitflagName(name: []const u8) !?BitflagName {
-        const tag = id_render.getAuthorTag(name);
-        const tagless_name = if (tag) |tag_name| name[0 .. name.len - tag_name.len] else name;
-
-        // Strip out the "version" number of a bitflag, like VkAccessFlagBits2KHR.
-        const base_name = std.mem.trimRight(u8, tagless_name, "0123456789");
-
-        const maybe_flag_bits_index = mem.lastIndexOf(u8, base_name, "FlagBits");
-        if (maybe_flag_bits_index == null) {
-            return null;
-        } else if (maybe_flag_bits_index != base_name.len - "FlagBits".len) {
-            // It is unlikely that a type that is not a flag bit would contain FlagBits,
-            // and more likely that we have missed something if FlagBits isn't the last
-            // part of base_name
-            return error.InvalidRegistry;
-        }
-
-        return BitflagName{
-            .base_name = base_name[0 .. base_name.len - "FlagBits".len],
-            .revision = if (base_name.len != tagless_name.len) tagless_name[base_name.len..] else null,
-            .tag = tag,
-        };
-    }
-
-    fn isFlags(name: []const u8) bool {
-        const tag = id_render.getAuthorTag(name);
-        const tagless_name = if (tag) |tag_name| name[0 .. name.len - tag_name.len] else name;
-        const base_name = std.mem.trimRight(u8, tagless_name, "0123456789");
-        return mem.endsWith(u8, base_name, "Flags");
-    }
-
-    fn resolveDeclaration(self: Self, name: []const u8) ?reg.DeclarationType {
-        const decl = self.decls_by_name.get(name) orelse return null;
-        return self.resolveAlias(decl) catch return null;
-    }
-
-    fn resolveAlias(self: Self, start_decl: reg.DeclarationType) !reg.DeclarationType {
-        var decl = start_decl;
-        while (true) {
-            const name = switch (decl) {
-                .alias => |alias| alias.name,
-                else => return decl,
-            };
-
-            decl = self.decls_by_name.get(name) orelse return error.InvalidRegistry;
-        }
-    }
-
-    fn isInOutPointer(self: Self, ptr: reg.Pointer) !bool {
-        if (ptr.child.* != .name) {
-            return false;
-        }
-
-        const decl = self.resolveDeclaration(ptr.child.name) orelse return error.InvalidRegistry;
-        if (decl != .container) {
-            return false;
-        }
-
-        const container = decl.container;
-        if (container.is_union) {
-            return false;
-        }
-
-        for (container.fields) |field| {
-            if (mem.eql(u8, field.name, "pNext")) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    fn classifyParam(self: Self, param: reg.Command.Param) !ParamType {
-        switch (param.param_type) {
-            .pointer => |ptr| {
-                if (param.is_buffer_len) {
-                    if (ptr.is_const or ptr.is_optional) {
-                        return error.InvalidRegistry;
-                    }
-
-                    return .mut_buffer_len;
-                }
-
-                if (ptr.child.* == .name) {
-                    const child_name = ptr.child.name;
-                    if (mem.eql(u8, child_name, "void")) {
-                        return .other;
-                    } else if (builtin_types.get(child_name) == null and trimVkNamespace(child_name).ptr == child_name.ptr) {
-                        return .other; // External type
-                    }
-                }
-
-                if (ptr.size == .one and !ptr.is_optional) {
-                    // Sometimes, a mutable pointer to a struct is taken, even though
-                    // Vulkan expects this struct to be initialized. This is particularly the case
-                    // for getting structs which include pNext chains.
-                    if (ptr.is_const) {
-                        return .in_pointer;
-                    } else if (try self.isInOutPointer(ptr)) {
-                        return .in_out_pointer;
-                    } else {
-                        return .out_pointer;
-                    }
-                }
-            },
-            .name => |name| {
-                if (dispatchable_handles.get(name) != null) {
-                    return .dispatch_handle;
-                }
-
-                if ((try extractBitflagName(name)) != null or isFlags(name)) {
-                    return .bitflags;
-                }
-            },
-            else => {},
-        }
-
-        if (param.is_buffer_len) {
-            return .buffer_len;
-        }
-
-        return .other;
-    }
-
-    fn classifyCommandDispatch(name: []const u8, command: reg.Command) CommandDispatchType {
-        if (dispatch_override_functions.get(name)) |dispatch_type| {
-            return dispatch_type;
-        }
-
-        switch (command.params[0].param_type) {
-            .name => |first_param_type_name| {
-                if (dispatchable_handles.get(first_param_type_name)) |dispatch_type| {
-                    return dispatch_type;
-                }
-            },
-            else => {},
-        }
-
-        return .instance;
-    }
-
-    fn render(self: *Self, writer: anytype) !void {
-        try writer.writeAll(preamble);
-
-        try writer.print("pub const have_vulkan_video = {};\n", .{self.have_video});
-
-        for (self.registry.api_constants) |api_constant| {
-            try renderApiConstant(writer, api_constant);
-        }
-
-        for (self.decls_by_name.keys(), self.decls_by_name.values()) |name, decl_type| {
-            try self.renderDecl(writer, .{
-                .name = name,
-                .decl_type = decl_type,
-            });
-        }
-
-        try self.renderCommandPtrs(writer);
-        try self.renderFeatureInfo(writer);
-        try self.renderExtensionInfo(writer);
-        try self.renderDispatchTables(writer);
-        try self.renderWrappers(writer);
-        try self.renderProxies(writer);
-    }
-
-    fn renderApiConstant(writer: anytype, api_constant: reg.ApiConstant) !void {
-        try writer.writeAll("pub const ");
-        try renderName(writer, api_constant.name);
-        try writer.writeAll(" = ");
-
-        switch (api_constant.value) {
-            .expr => |expr| try renderApiConstantExpr(writer, expr),
-            inline .version, .video_std_version => |version, kind| {
-                try writer.writeAll("makeApiVersion(");
-                // For Vulkan Video, just re-use the API version and set the variant to 0.
-                if (kind == .video_std_version) {
-                    try writer.writeAll("0, ");
-                }
-                for (version, 0..) |part, i| {
-                    if (i != 0) {
-                        try writer.writeAll(", ");
-                    }
-                    try renderApiConstantExpr(writer, part);
-                }
-                try writer.writeAll(")");
-            },
-        }
-
-        try writer.writeAll(";\n");
-    }
-
-    fn renderApiConstantExpr(writer: anytype, expr: []const u8) !void {
-        const adjusted_expr = if (expr.len > 2 and expr[0] == '(' and expr[expr.len - 1] == ')')
-            expr[1 .. expr.len - 1]
-        else
-            expr;
-
-        var tokenizer = cparse.CTokenizer{ .source = adjusted_expr };
-        var peeked: ?cparse.Token = null;
-        while (true) {
-            const tok = peeked orelse (try tokenizer.next()) orelse break;
-            peeked = null;
-
-            switch (tok.kind) {
-                .lparen, .rparen, .tilde, .minus => {
-                    try writer.writeAll(tok.text);
-                    continue;
-                },
-                .id => {
-                    try renderName(writer, tok.text);
-                    continue;
-                },
-                .int => {},
-                else => return error.InvalidApiConstant,
+                return .mut_buffer_len;
             }
 
-            const suffix = (try tokenizer.next()) orelse {
-                try writer.writeAll(tok.text);
-                break;
-            };
-
-            switch (suffix.kind) {
-                .id => {
-                    if (mem.eql(u8, suffix.text, "ULL")) {
-                        try writer.print("@as(u64, {s})", .{tok.text});
-                    } else if (mem.eql(u8, suffix.text, "U")) {
-                        try writer.print("@as(u32, {s})", .{tok.text});
-                    } else {
-                        std.debug.print("aaa {s}\n", .{suffix.text});
-                        return error.InvalidApiConstant;
-                    }
-                },
-                .dot => {
-                    const decimal = (try tokenizer.next()) orelse return error.InvalidConstantExpr;
-                    try writer.print("@as(f32, {s}.{s})", .{ tok.text, decimal.text });
-
-                    const f = (try tokenizer.next()) orelse return error.InvalidConstantExpr;
-                    if (f.kind != .id or f.text.len != 1 or (f.text[0] != 'f' and f.text[0] != 'F')) {
-                        return error.InvalidApiConstant;
-                    }
-                },
-                else => {
-                    try writer.writeAll(tok.text);
-                    peeked = suffix;
-                },
-            }
-        }
-    }
-
-    fn renderTypeInfo(writer: std.ArrayList(u8).Writer, type_info: reg.TypeInfo) RenderTypeInfoError!void {
-        switch (type_info) {
-            .name => |name| try renderName(writer, name),
-            .command_ptr => |command_ptr| try renderCommandPtr(writer, command_ptr, true),
-            .pointer => |pointer| try renderPointer(writer, pointer),
-            .array => |array| try renderArray(writer, array),
-        }
-    }
-
-    fn renderName(writer: std.ArrayList(u8).Writer, name: []const u8) !void {
-        if (builtin_types.get(name)) |zig_name| {
-            try writer.writeAll(zig_name);
-            return;
-        } else if (try extractBitflagName(name)) |bitflag_name| {
-            try writeIdentifierFmt(writer, "{s}Flags{s}{s}", .{
-                trimVkNamespace(bitflag_name.base_name),
-                @as([]const u8, if (bitflag_name.revision) |revision| revision else ""),
-                @as([]const u8, if (bitflag_name.tag) |tag| tag else ""),
-            });
-            return;
-        } else if (mem.startsWith(u8, name, "vk")) {
-            // Function type, always render with the exact same text for linking purposes.
-            try writeIdentifier(writer, name);
-            return;
-        } else if (mem.startsWith(u8, name, "Vk")) {
-            // Type, strip namespace and write, as they are alreay in title case.
-            try writeIdentifier(writer, name[2..]);
-            return;
-        } else if (mem.startsWith(u8, name, "PFN_vk")) {
-            // Function pointer type, strip off the PFN_vk part and replace it with Pfn. Note that
-            // this function is only called to render the typedeffed function pointers like vkVoidFunction
-            try writeIdentifierFmt(writer, "Pfn{s}", .{name[6..]});
-            return;
-        } else if (mem.startsWith(u8, name, "VK_")) {
-            // Constants
-            try writeIdentifier(writer, name[3..]);
-            return;
-        }
-
-        try writeIdentifier(writer, name);
-    }
-
-    fn renderCommandPtr(writer: std.ArrayList(u8).Writer, command_ptr: reg.Command, optional: bool) !void {
-        if (optional) {
-            try writer.writeByte('?');
-        }
-        try writer.writeAll("*const fn(");
-        for (command_ptr.params) |param| {
-            try writeIdentifierWithCase(writer, .snake, param.name);
-            try writer.writeAll(": ");
-
-            blk: {
-                if (param.param_type == .name) {
-                    if (try extractBitflagName(param.param_type.name)) |bitflag_name| {
-                        try writeIdentifierFmt(writer, "{s}Flags{s}{s}", .{
-                            trimVkNamespace(bitflag_name.base_name),
-                            @as([]const u8, if (bitflag_name.revision) |revision| revision else ""),
-                            @as([]const u8, if (bitflag_name.tag) |tag| tag else ""),
-                        });
-                        break :blk;
-                    } else if (isFlags(param.param_type.name)) {
-                        try renderTypeInfo(writer, param.param_type);
-                        break :blk;
-                    }
+            if (ptr.child.* == .name) {
+                const child_name = ptr.child.name;
+                if (mem.eql(u8, child_name, "void")) {
+                    return .other;
+                } else if (builtin_types.get(child_name) == null and trimVkNamespace(child_name).ptr == child_name.ptr) {
+                    return .other; // External type
                 }
-
-                try renderTypeInfo(writer, param.param_type);
             }
 
-            try writer.writeAll(", ");
-        }
-        try writer.writeAll(") callconv(vulkan_call_conv)");
-        try renderTypeInfo(writer, command_ptr.return_type.*);
-    }
-
-    fn renderPointer(writer: anytype, pointer: reg.Pointer) !void {
-        const child_is_void = pointer.child.* == .name and mem.eql(u8, pointer.child.name, "void");
-
-        if (pointer.is_optional) {
-            try writer.writeByte('?');
-        }
-
-        const size = if (child_is_void) .one else pointer.size;
-        switch (size) {
-            .one => try writer.writeByte('*'),
-            .many, .other_field => try writer.writeAll("[*]"),
-            .zero_terminated => try writer.writeAll("[*:0]"),
-        }
-
-        if (pointer.is_const) {
-            try writer.writeAll("const ");
-        }
-
-        if (child_is_void) {
-            try writer.writeAll("anyopaque");
-        } else {
-            try renderTypeInfo(writer, pointer.child.*);
-        }
-    }
-
-    fn renderArray(writer: anytype, array: reg.Array) !void {
-        try writer.writeByte('[');
-        switch (array.size) {
-            .int => |size| try writer.print("{}", .{size}),
-            .alias => |alias| try renderName(writer, alias),
-        }
-        try writer.writeByte(']');
-        try renderTypeInfo(writer, array.child.*);
-    }
-
-    fn renderDecl(self: *Self, writer: anytype, decl: reg.Declaration) !void {
-        switch (decl.decl_type) {
-            .container => |container| try self.renderContainer(writer, decl.name, container),
-            .enumeration => |enumeration| try renderEnumeration(writer, decl.name, enumeration),
-            .bitmask => |bitmask| try renderBitmask(writer, decl.name, bitmask),
-            .handle => |handle| try renderHandle(writer, decl.name, handle),
-            .command => {},
-            .alias => |alias| try renderAlias(writer, decl.name, alias),
-            .foreign => |foreign| try renderForeign(writer, decl.name, foreign),
-            .typedef => |type_info| try renderTypedef(writer, decl.name, type_info),
-            .external => try renderExternal(writer, decl.name),
-        }
-    }
-
-    fn renderSpecialContainer(writer: anytype, name: []const u8) !bool {
-        const maybe_author = id_render.getAuthorTag(name);
-        const basename = id_render.stripAuthorTag(name);
-        if (std.mem.eql(u8, basename, "VkAccelerationStructureInstance")) {
-            try writer.print(
-                \\extern struct {{
-                \\    transform: TransformMatrix{s},
-                \\    instance_custom_index_and_mask: packed struct(u32) {{
-                \\        instance_custom_index: u24,
-                \\        mask: u8,
-                \\    }},
-                \\    instance_shader_binding_table_record_offset_and_flags: packed struct(u32) {{
-                \\        instance_shader_binding_table_record_offset: u24,
-                \\        flags: u8, // GeometryInstanceFlagsKHR
-                \\    }},
-                \\    acceleration_structure_reference: u64,
-                \\}};
-                \\
-            ,
-                .{maybe_author orelse ""},
-            );
-            return true;
-        } else if (std.mem.eql(u8, basename, "VkAccelerationStructureSRTMotionInstance")) {
-            try writer.print(
-                \\extern struct {{
-                \\    transform_t0: SRTData{0s},
-                \\    transform_t1: SRTData{0s},
-                \\    instance_custom_index_and_mask: packed struct(u32) {{
-                \\        instance_custom_index: u24,
-                \\        mask: u8,
-                \\    }},
-                \\    instance_shader_binding_table_record_offset_and_flags: packed struct(u32) {{
-                \\        instance_shader_binding_table_record_offset: u24,
-                \\        flags: u8, // GeometryInstanceFlagsKHR
-                \\    }},
-                \\    acceleration_structure_reference: u64,
-                \\}};
-                \\
-            ,
-                .{maybe_author orelse ""},
-            );
-            return true;
-        } else if (std.mem.eql(u8, basename, "VkAccelerationStructureMatrixMotionInstance")) {
-            try writer.print(
-                \\extern struct {{
-                \\    transform_t0: TransformMatrix{0s},
-                \\    transform_t1: TransformMatrix{0s},
-                \\    instance_custom_index_and_mask: packed struct(u32) {{
-                \\        instance_custom_index: u24,
-                \\        mask: u8,
-                \\    }},
-                \\    instance_shader_binding_table_record_offset_and_flags: packed struct(u32) {{
-                \\        instance_shader_binding_table_record_offset: u24,
-                \\        flags: u8, // GeometryInstanceFlagsKHR
-                \\    }},
-                \\    acceleration_structure_reference: u64,
-                \\}};
-                \\
-            ,
-                .{maybe_author orelse ""},
-            );
-            return true;
-        } else if (std.mem.eql(u8, basename, "VkClusterAccelerationStructureBuildTriangleClusterInfo")) {
-            try writer.print(
-                \\extern struct {{
-                \\    cluster_id: u32,
-                \\    cluster_flags: ClusterAccelerationStructureClusterFlags{0s},
-                \\    cluster_data: packed struct(u32) {{
-                \\        triangle_count: u9,
-                \\        vertex_count: u9,
-                \\        position_truncate_bit_count: u6,
-                \\        index_type: u4,
-                \\        opacity_micromap_index_type: u4,
-                \\    }},
-                \\    base_geometry_index_and_geometry_flags: ClusterAccelerationStructureGeometryIndexAndGeometryFlags{0s},
-                \\    index_buffer_stride: u16,
-                \\    vertex_buffer_stride: u16,
-                \\    geometry_index_and_flags_buffer_stride: u16,
-                \\    opacity_micromap_index_buffer_stride: u16,
-                \\    index_buffer: DeviceAddress,
-                \\    vertex_buffer: DeviceAddress,
-                \\    geometry_index_and_flags_buffer: DeviceAddress,
-                \\    opacity_micromap_array: DeviceAddress,
-                \\    opacity_micromap_index_buffer: DeviceAddress,
-                \\}};
-            ,
-                .{maybe_author orelse ""},
-            );
-            return true;
-        } else if (std.mem.eql(u8, basename, "VkClusterAccelerationStructureBuildTriangleClusterTemplateInfo")) {
-            try writer.print(
-                \\extern struct {{
-                \\    cluster_id: u32,
-                \\    cluster_flags: ClusterAccelerationStructureClusterFlags{0s},
-                \\    cluster_data: packed struct(u32) {{
-                \\        triangle_count: u9,
-                \\        vertex_count: u9,
-                \\        position_truncate_bit_count: u6,
-                \\        index_type: u4,
-                \\        opacity_micromap_index_type: u4,
-                \\    }},
-                \\    base_geometry_index_and_geometry_flags: ClusterAccelerationStructureGeometryIndexAndGeometryFlags{0s},
-                \\    index_buffer_stride: u16,
-                \\    vertex_buffer_stride: u16,
-                \\    geometry_index_and_flags_buffer_stride: u16,
-                \\    opacity_micromap_index_buffer_stride: u16,
-                \\    index_buffer: DeviceAddress,
-                \\    vertex_buffer: DeviceAddress,
-                \\    geometry_index_and_flags_buffer: DeviceAddress,
-                \\    opacity_micromap_array: DeviceAddress,
-                \\    opacity_micromap_index_buffer: DeviceAddress,
-                \\    instantiation_bounding_box_limit: DeviceAddress,
-                \\}};
-            ,
-                .{maybe_author orelse ""},
-            );
-            return true;
-        } else if (std.mem.eql(u8, basename, "VkClusterAccelerationStructureInstantiateClusterInfo")) {
-            try writer.print(
-                \\extern struct {{
-                \\    cluster_id_offset: u32,
-                \\    geometry_index_offset: packed struct(u32) {{
-                \\       offset: u24,
-                \\       reserved: u8 = 0,
-                \\    }},
-                \\    cluster_template_address: DeviceAddress,
-                \\    vertex_buffer: StridedDeviceAddress{0s},
-                \\}};
-            ,
-                .{maybe_author orelse ""},
-            );
-            return true;
-        }
-
-        return false;
-    }
-
-    fn renderSimpleBitContainer(writer: anytype, container: reg.Container) !bool {
-        var total_bits: usize = 0;
-        var is_flags_container = true;
-        for (container.fields) |field| {
-            const bits = field.bits orelse {
-                // C abi type - not a packed struct.
-                return false;
-            };
-            total_bits += bits;
-            if (bits != 1) {
-                is_flags_container = false;
-            }
-        }
-
-        try writer.writeAll("packed struct(u32) {");
-
-        for (container.fields) |field| {
-            const bits = field.bits.?;
-            try writeIdentifierWithCase(writer, .snake, field.name);
-            try writer.writeAll(": ");
-
-            // Default-zero fields that look like they are not used.
-            if (std.mem.eql(u8, field.name, "reserved")) {
-                try writer.print(" u{} = 0,\n", .{field.bits.?});
-            } else if (bits == 1) {
-                // Assume its a flag.
-                if (is_flags_container) {
-                    try writer.writeAll(" bool = false,\n");
+            if (ptr.size == .one and !ptr.is_optional) {
+                // Sometimes, a mutable pointer to a struct is taken, even though
+                // Vulkan expects this struct to be initialized. This is particularly the case
+                // for getting structs which include pNext chains.
+                if (ptr.is_const) {
+                    return .in_pointer;
+                } else if (try isInOutPointer(self, ptr)) {
+                    return .in_out_pointer;
                 } else {
-                    try writer.writeAll(" bool,\n");
+                    return .out_pointer;
                 }
-            } else {
-                try writer.print(" u{},\n", .{field.bits.?});
             }
+        },
+        .name => |name| {
+            if (dispatchable_handles.get(name) != null) {
+                return .dispatch_handle;
+            }
+
+            if ((try extractBitflagName(name)) != null or isFlags(name)) {
+                return .bitflags;
+            }
+        },
+        else => {},
+    }
+
+    if (param.is_buffer_len) {
+        return .buffer_len;
+    }
+
+    return .other;
+}
+
+fn classifyCommandDispatch(name: []const u8, command: reg.Command) CommandDispatchType {
+    if (dispatch_override_functions.get(name)) |dispatch_type| {
+        return dispatch_type;
+    }
+
+    switch (command.params[0].param_type) {
+        .name => |first_param_type_name| {
+            if (dispatchable_handles.get(first_param_type_name)) |dispatch_type| {
+                return dispatch_type;
+            }
+        },
+        else => {},
+    }
+
+    return .instance;
+}
+
+fn renderApiConstant(writer: anytype, api_constant: reg.ApiConstant) !void {
+    try writer.writeAll("pub const ");
+    try renderName(writer, api_constant.name);
+    try writer.writeAll(" = ");
+
+    switch (api_constant.value) {
+        .expr => |expr| try renderApiConstantExpr(writer, expr),
+        inline .version, .video_std_version => |version, kind| {
+            try writer.writeAll("makeApiVersion(");
+            // For Vulkan Video, just re-use the API version and set the variant to 0.
+            if (kind == .video_std_version) {
+                try writer.writeAll("0, ");
+            }
+            for (version, 0..) |part, i| {
+                if (i != 0) {
+                    try writer.writeAll(", ");
+                }
+                try renderApiConstantExpr(writer, part);
+            }
+            try writer.writeAll(")");
+        },
+    }
+
+    try writer.writeAll(";\n");
+}
+
+fn renderApiConstantExpr(writer: anytype, expr: []const u8) !void {
+    const adjusted_expr = if (expr.len > 2 and expr[0] == '(' and expr[expr.len - 1] == ')')
+        expr[1 .. expr.len - 1]
+    else
+        expr;
+
+    var tokenizer = cparse.CTokenizer{ .source = adjusted_expr };
+    var peeked: ?cparse.Token = null;
+    while (true) {
+        const tok = peeked orelse (try tokenizer.next()) orelse break;
+        peeked = null;
+
+        switch (tok.kind) {
+            .lparen, .rparen, .tilde, .minus => {
+                try writer.writeAll(tok.text);
+                continue;
+            },
+            .id => {
+                try renderName(writer, tok.text);
+                continue;
+            },
+            .int => {},
+            else => return error.InvalidApiConstant,
         }
 
-        if (total_bits != 32) {
-            try writer.print("_reserved: u{} = 0,\n", .{32 - total_bits});
+        const suffix = (try tokenizer.next()) orelse {
+            try writer.writeAll(tok.text);
+            break;
+        };
+
+        switch (suffix.kind) {
+            .id => {
+                if (mem.eql(u8, suffix.text, "ULL")) {
+                    try writer.print("@as(u64, {s})", .{tok.text});
+                } else if (mem.eql(u8, suffix.text, "U")) {
+                    try writer.print("@as(u32, {s})", .{tok.text});
+                } else {
+                    std.debug.print("aaa {s}\n", .{suffix.text});
+                    return error.InvalidApiConstant;
+                }
+            },
+            .dot => {
+                const decimal = (try tokenizer.next()) orelse return error.InvalidConstantExpr;
+                try writer.print("@as(f32, {s}.{s})", .{ tok.text, decimal.text });
+
+                const f = (try tokenizer.next()) orelse return error.InvalidConstantExpr;
+                if (f.kind != .id or f.text.len != 1 or (f.text[0] != 'f' and f.text[0] != 'F')) {
+                    return error.InvalidApiConstant;
+                }
+            },
+            else => {
+                try writer.writeAll(tok.text);
+                peeked = suffix;
+            },
+        }
+    }
+}
+
+fn renderTypeInfo(writer: std.ArrayList(u8).Writer, type_info: reg.TypeInfo) RenderTypeInfoError!void {
+    switch (type_info) {
+        .name => |name| try renderName(writer, name),
+        .command_ptr => |command_ptr| try renderCommandPtr(writer, command_ptr, true),
+        .pointer => |pointer| try renderPointer(writer, pointer),
+        .array => |array| try renderArray(writer, array),
+    }
+}
+
+fn renderName(writer: std.ArrayList(u8).Writer, name: []const u8) !void {
+    if (builtin_types.get(name)) |zig_name| {
+        try writer.writeAll(zig_name);
+        return;
+    } else if (try extractBitflagName(name)) |bitflag_name| {
+        try writeIdentifierFmt(writer, "{s}Flags{s}{s}", .{
+            trimVkNamespace(bitflag_name.base_name),
+            @as([]const u8, if (bitflag_name.revision) |revision| revision else ""),
+            @as([]const u8, if (bitflag_name.tag) |tag| tag else ""),
+        });
+        return;
+    } else if (mem.startsWith(u8, name, "vk")) {
+        // Function type, always render with the exact same text for linking purposes.
+        try writeIdentifier(writer, name);
+        return;
+    } else if (mem.startsWith(u8, name, "Vk")) {
+        // Type, strip namespace and write, as they are alreay in title case.
+        try writeIdentifier(writer, name[2..]);
+        return;
+    } else if (mem.startsWith(u8, name, "PFN_vk")) {
+        // Function pointer type, strip off the PFN_vk part and replace it with Pfn. Note that
+        // this function is only called to render the typedeffed function pointers like vkVoidFunction
+        try writeIdentifierFmt(writer, "Pfn{s}", .{name[6..]});
+        return;
+    } else if (mem.startsWith(u8, name, "VK_")) {
+        // Constants
+        try writeIdentifier(writer, name[3..]);
+        return;
+    }
+
+    try writeIdentifier(writer, name);
+}
+
+fn renderCommandPtr(writer: std.ArrayList(u8).Writer, command_ptr: reg.Command, optional: bool) !void {
+    if (optional) {
+        try writer.writeByte('?');
+    }
+    try writer.writeAll("*const fn(");
+    for (command_ptr.params) |param| {
+        try writeIdentifierWithCase(writer, .snake, param.name);
+        try writer.writeAll(": ");
+
+        blk: {
+            if (param.param_type == .name) {
+                if (try extractBitflagName(param.param_type.name)) |bitflag_name| {
+                    try writeIdentifierFmt(writer, "{s}Flags{s}{s}", .{
+                        trimVkNamespace(bitflag_name.base_name),
+                        @as([]const u8, if (bitflag_name.revision) |revision| revision else ""),
+                        @as([]const u8, if (bitflag_name.tag) |tag| tag else ""),
+                    });
+                    break :blk;
+                } else if (isFlags(param.param_type.name)) {
+                    try renderTypeInfo(writer, param.param_type);
+                    break :blk;
+                }
+            }
+
+            try renderTypeInfo(writer, param.param_type);
         }
 
-        try writer.writeAll("};\n");
+        try writer.writeAll(", ");
+    }
+    try writer.writeAll(") callconv(vulkan_call_conv)");
+    try renderTypeInfo(writer, command_ptr.return_type.*);
+}
+
+fn renderPointer(writer: anytype, pointer: reg.Pointer) !void {
+    const child_is_void = pointer.child.* == .name and mem.eql(u8, pointer.child.name, "void");
+
+    if (pointer.is_optional) {
+        try writer.writeByte('?');
+    }
+
+    const size = if (child_is_void) .one else pointer.size;
+    switch (size) {
+        .one => try writer.writeByte('*'),
+        .many, .other_field => try writer.writeAll("[*]"),
+        .zero_terminated => try writer.writeAll("[*:0]"),
+    }
+
+    if (pointer.is_const) {
+        try writer.writeAll("const ");
+    }
+
+    if (child_is_void) {
+        try writer.writeAll("anyopaque");
+    } else {
+        try renderTypeInfo(writer, pointer.child.*);
+    }
+}
+
+fn renderArray(writer: anytype, array: reg.Array) !void {
+    try writer.writeByte('[');
+    switch (array.size) {
+        .int => |size| try writer.print("{}", .{size}),
+        .alias => |alias| try renderName(writer, alias),
+    }
+    try writer.writeByte(']');
+    try renderTypeInfo(writer, array.child.*);
+}
+
+fn renderDecl(self: *Self, writer: anytype, decl: reg.Declaration) !void {
+    switch (decl.decl_type) {
+        .container => |container| try renderContainer(self, writer, decl.name, container),
+        .enumeration => |enumeration| try renderEnumeration(writer, decl.name, enumeration),
+        .bitmask => |bitmask| try renderBitmask(writer, decl.name, bitmask),
+        .handle => |handle| try renderHandle(writer, decl.name, handle),
+        .command => {},
+        .alias => |alias| try renderAlias(writer, decl.name, alias),
+        .foreign => |foreign| try renderForeign(writer, decl.name, foreign),
+        .typedef => |type_info| try renderTypedef(writer, decl.name, type_info),
+        .external => try renderExternal(writer, decl.name),
+    }
+}
+
+fn renderSpecialContainer(writer: anytype, name: []const u8) !bool {
+    const maybe_author = id_render.getAuthorTag(name);
+    const basename = id_render.stripAuthorTag(name);
+    if (std.mem.eql(u8, basename, "VkAccelerationStructureInstance")) {
+        try writer.print(
+            \\extern struct {{
+            \\    transform: TransformMatrix{s},
+            \\    instance_custom_index_and_mask: packed struct(u32) {{
+            \\        instance_custom_index: u24,
+            \\        mask: u8,
+            \\    }},
+            \\    instance_shader_binding_table_record_offset_and_flags: packed struct(u32) {{
+            \\        instance_shader_binding_table_record_offset: u24,
+            \\        flags: u8, // GeometryInstanceFlagsKHR
+            \\    }},
+            \\    acceleration_structure_reference: u64,
+            \\}};
+            \\
+        ,
+            .{maybe_author orelse ""},
+        );
+        return true;
+    } else if (std.mem.eql(u8, basename, "VkAccelerationStructureSRTMotionInstance")) {
+        try writer.print(
+            \\extern struct {{
+            \\    transform_t0: SRTData{0s},
+            \\    transform_t1: SRTData{0s},
+            \\    instance_custom_index_and_mask: packed struct(u32) {{
+            \\        instance_custom_index: u24,
+            \\        mask: u8,
+            \\    }},
+            \\    instance_shader_binding_table_record_offset_and_flags: packed struct(u32) {{
+            \\        instance_shader_binding_table_record_offset: u24,
+            \\        flags: u8, // GeometryInstanceFlagsKHR
+            \\    }},
+            \\    acceleration_structure_reference: u64,
+            \\}};
+            \\
+        ,
+            .{maybe_author orelse ""},
+        );
+        return true;
+    } else if (std.mem.eql(u8, basename, "VkAccelerationStructureMatrixMotionInstance")) {
+        try writer.print(
+            \\extern struct {{
+            \\    transform_t0: TransformMatrix{0s},
+            \\    transform_t1: TransformMatrix{0s},
+            \\    instance_custom_index_and_mask: packed struct(u32) {{
+            \\        instance_custom_index: u24,
+            \\        mask: u8,
+            \\    }},
+            \\    instance_shader_binding_table_record_offset_and_flags: packed struct(u32) {{
+            \\        instance_shader_binding_table_record_offset: u24,
+            \\        flags: u8, // GeometryInstanceFlagsKHR
+            \\    }},
+            \\    acceleration_structure_reference: u64,
+            \\}};
+            \\
+        ,
+            .{maybe_author orelse ""},
+        );
+        return true;
+    } else if (std.mem.eql(u8, basename, "VkClusterAccelerationStructureBuildTriangleClusterInfo")) {
+        try writer.print(
+            \\extern struct {{
+            \\    cluster_id: u32,
+            \\    cluster_flags: ClusterAccelerationStructureClusterFlags{0s},
+            \\    cluster_data: packed struct(u32) {{
+            \\        triangle_count: u9,
+            \\        vertex_count: u9,
+            \\        position_truncate_bit_count: u6,
+            \\        index_type: u4,
+            \\        opacity_micromap_index_type: u4,
+            \\    }},
+            \\    base_geometry_index_and_geometry_flags: ClusterAccelerationStructureGeometryIndexAndGeometryFlags{0s},
+            \\    index_buffer_stride: u16,
+            \\    vertex_buffer_stride: u16,
+            \\    geometry_index_and_flags_buffer_stride: u16,
+            \\    opacity_micromap_index_buffer_stride: u16,
+            \\    index_buffer: DeviceAddress,
+            \\    vertex_buffer: DeviceAddress,
+            \\    geometry_index_and_flags_buffer: DeviceAddress,
+            \\    opacity_micromap_array: DeviceAddress,
+            \\    opacity_micromap_index_buffer: DeviceAddress,
+            \\}};
+        ,
+            .{maybe_author orelse ""},
+        );
+        return true;
+    } else if (std.mem.eql(u8, basename, "VkClusterAccelerationStructureBuildTriangleClusterTemplateInfo")) {
+        try writer.print(
+            \\extern struct {{
+            \\    cluster_id: u32,
+            \\    cluster_flags: ClusterAccelerationStructureClusterFlags{0s},
+            \\    cluster_data: packed struct(u32) {{
+            \\        triangle_count: u9,
+            \\        vertex_count: u9,
+            \\        position_truncate_bit_count: u6,
+            \\        index_type: u4,
+            \\        opacity_micromap_index_type: u4,
+            \\    }},
+            \\    base_geometry_index_and_geometry_flags: ClusterAccelerationStructureGeometryIndexAndGeometryFlags{0s},
+            \\    index_buffer_stride: u16,
+            \\    vertex_buffer_stride: u16,
+            \\    geometry_index_and_flags_buffer_stride: u16,
+            \\    opacity_micromap_index_buffer_stride: u16,
+            \\    index_buffer: DeviceAddress,
+            \\    vertex_buffer: DeviceAddress,
+            \\    geometry_index_and_flags_buffer: DeviceAddress,
+            \\    opacity_micromap_array: DeviceAddress,
+            \\    opacity_micromap_index_buffer: DeviceAddress,
+            \\    instantiation_bounding_box_limit: DeviceAddress,
+            \\}};
+        ,
+            .{maybe_author orelse ""},
+        );
+        return true;
+    } else if (std.mem.eql(u8, basename, "VkClusterAccelerationStructureInstantiateClusterInfo")) {
+        try writer.print(
+            \\extern struct {{
+            \\    cluster_id_offset: u32,
+            \\    geometry_index_offset: packed struct(u32) {{
+            \\       offset: u24,
+            \\       reserved: u8 = 0,
+            \\    }},
+            \\    cluster_template_address: DeviceAddress,
+            \\    vertex_buffer: StridedDeviceAddress{0s},
+            \\}};
+        ,
+            .{maybe_author orelse ""},
+        );
         return true;
     }
 
-    fn renderContainer(self: *Self, writer: anytype, name: []const u8, container: reg.Container) !void {
-        try writer.writeAll("pub const ");
-        try renderName(writer, name);
-        try writer.writeAll(" = ");
+    return false;
+}
 
-        if (try renderSimpleBitContainer(writer, container)) {
-            return;
+fn renderSimpleBitContainer(writer: anytype, container: reg.Container) !bool {
+    var total_bits: usize = 0;
+    var is_flags_container = true;
+    for (container.fields) |field| {
+        const bits = field.bits orelse {
+            // C abi type - not a packed struct.
+            return false;
+        };
+        total_bits += bits;
+        if (bits != 1) {
+            is_flags_container = false;
         }
-
-        if (try renderSpecialContainer(writer, name)) {
-            return;
-        }
-
-        for (container.fields) |field| {
-            if (field.bits != null) {
-                return error.UnhandledBitfieldStruct;
-            }
-        } else {
-            try writer.writeAll("extern ");
-        }
-
-        if (container.is_union) {
-            try writer.writeAll("union {");
-        } else {
-            try writer.writeAll("struct {");
-        }
-
-        for (container.fields) |field| {
-            try writeIdentifierWithCase(writer, .snake, field.name);
-            try writer.writeAll(": ");
-            if (field.bits) |bits| {
-                try writer.print(" u{},", .{bits});
-                if (field.field_type != .name or builtin_types.get(field.field_type.name) == null) {
-                    try writer.writeAll("// ");
-                    try renderTypeInfo(writer, field.field_type);
-                    try writer.writeByte('\n');
-                }
-            } else {
-                try renderTypeInfo(writer, field.field_type);
-                if (!container.is_union) {
-                    try self.renderContainerDefaultField(writer, name, container, field);
-                }
-                try writer.writeAll(", ");
-            }
-        }
-
-        try writer.writeAll("};\n");
     }
 
-    fn renderContainerDefaultField(
-        self: *Self,
-        writer: anytype,
-        name: []const u8,
-        container: reg.Container,
-        field: reg.Container.Field,
-    ) !void {
-        if (mem.eql(u8, field.name, "sType")) {
-            if (container.stype == null) {
-                return;
+    try writer.writeAll("packed struct(u32) {");
+
+    for (container.fields) |field| {
+        const bits = field.bits.?;
+        try writeIdentifierWithCase(writer, .snake, field.name);
+        try writer.writeAll(": ");
+
+        // Default-zero fields that look like they are not used.
+        if (std.mem.eql(u8, field.name, "reserved")) {
+            try writer.print(" u{} = 0,\n", .{field.bits.?});
+        } else if (bits == 1) {
+            // Assume its a flag.
+            if (is_flags_container) {
+                try writer.writeAll(" bool = false,\n");
+            } else {
+                try writer.writeAll(" bool,\n");
             }
+        } else {
+            try writer.print(" u{},\n", .{field.bits.?});
+        }
+    }
 
-            const stype = container.stype.?;
-            if (!mem.startsWith(u8, stype, "VK_STRUCTURE_TYPE_")) {
-                return error.InvalidRegistry;
+    if (total_bits != 32) {
+        try writer.print("_reserved: u{} = 0,\n", .{32 - total_bits});
+    }
+
+    try writer.writeAll("};\n");
+    return true;
+}
+
+fn renderContainer(self: *Self, writer: anytype, name: []const u8, container: reg.Container) !void {
+    try writer.writeAll("pub const ");
+    try renderName(writer, name);
+    try writer.writeAll(" = ");
+
+    if (try renderSimpleBitContainer(writer, container)) {
+        return;
+    }
+
+    if (try renderSpecialContainer(writer, name)) {
+        return;
+    }
+
+    for (container.fields) |field| {
+        if (field.bits != null) {
+            return error.UnhandledBitfieldStruct;
+        }
+    } else {
+        try writer.writeAll("extern ");
+    }
+
+    if (container.is_union) {
+        try writer.writeAll("union {");
+    } else {
+        try writer.writeAll("struct {");
+    }
+
+    for (container.fields) |field| {
+        try writeIdentifierWithCase(writer, .snake, field.name);
+        try writer.writeAll(": ");
+        if (field.bits) |bits| {
+            try writer.print(" u{},", .{bits});
+            if (field.field_type != .name or builtin_types.get(field.field_type.name) == null) {
+                try writer.writeAll("// ");
+                try renderTypeInfo(writer, field.field_type);
+                try writer.writeByte('\n');
             }
+        } else {
+            try renderTypeInfo(writer, field.field_type);
+            if (!container.is_union) {
+                try renderContainerDefaultField(self, writer, name, container, field);
+            }
+            try writer.writeAll(", ");
+        }
+    }
 
-            // Some structures dont have a VK_STRUCTURE_TYPE for some reason apparently...
-            // See https://github.com/KhronosGroup/Vulkan-Docs/issues/1225
-            _ = self.structure_types.get(stype) orelse return;
+    try writer.writeAll("};\n");
+}
 
-            try writer.writeAll(" = .");
-            try writeIdentifierWithCase(writer, .snake, stype["VK_STRUCTURE_TYPE_".len..]);
-        } else if (field.field_type == .name and mem.eql(u8, "VkBool32", field.field_type.name) and isFeatureStruct(name, container.extends)) {
-            try writer.writeAll(" = FALSE");
-        } else if (field.is_optional) {
-            if (field.field_type == .name) {
-                const field_type_name = field.field_type.name;
-                if (self.resolveDeclaration(field_type_name)) |decl_type| {
-                    if (decl_type == .handle) {
-                        try writer.writeAll(" = .null_handle");
-                    } else if (decl_type == .bitmask) {
-                        try writer.writeAll(" = .{}");
-                    } else if (decl_type == .typedef and decl_type.typedef == .command_ptr) {
-                        try writer.writeAll(" = null");
-                    } else if ((decl_type == .typedef and builtin_types.has(decl_type.typedef.name)) or
-                        (decl_type == .foreign and builtin_types.has(field_type_name)))
-                    {
-                        try writer.writeAll(" = 0");
-                    }
+fn renderContainerDefaultField(
+    self: *Self,
+    writer: anytype,
+    name: []const u8,
+    container: reg.Container,
+    field: reg.Container.Field,
+) !void {
+    if (mem.eql(u8, field.name, "sType")) {
+        if (container.stype == null) {
+            return;
+        }
+
+        const stype = container.stype.?;
+        if (!mem.startsWith(u8, stype, "VK_STRUCTURE_TYPE_")) {
+            return error.InvalidRegistry;
+        }
+
+        // Some structures dont have a VK_STRUCTURE_TYPE for some reason apparently...
+        // See https://github.com/KhronosGroup/Vulkan-Docs/issues/1225
+        _ = self.structure_types.get(stype) orelse return;
+
+        try writer.writeAll(" = .");
+        try writeIdentifierWithCase(writer, .snake, stype["VK_STRUCTURE_TYPE_".len..]);
+    } else if (field.field_type == .name and mem.eql(u8, "VkBool32", field.field_type.name) and isFeatureStruct(name, container.extends)) {
+        try writer.writeAll(" = FALSE");
+    } else if (field.is_optional) {
+        if (field.field_type == .name) {
+            const field_type_name = field.field_type.name;
+            if (self.resolveDeclaration(field_type_name)) |decl_type| {
+                if (decl_type == .handle) {
+                    try writer.writeAll(" = .null_handle");
+                } else if (decl_type == .bitmask) {
+                    try writer.writeAll(" = .{}");
+                } else if (decl_type == .typedef and decl_type.typedef == .command_ptr) {
+                    try writer.writeAll(" = null");
+                } else if ((decl_type == .typedef and builtin_types.has(decl_type.typedef.name)) or
+                    (decl_type == .foreign and builtin_types.has(field_type_name)))
+                {
+                    try writer.writeAll(" = 0");
                 }
-            } else if (field.field_type == .pointer) {
-                try writer.writeAll(" = null");
             }
-        } else if (field.field_type == .pointer and field.field_type.pointer.is_optional) {
-            // pointer nullability could be here or above
+        } else if (field.field_type == .pointer) {
             try writer.writeAll(" = null");
         }
+    } else if (field.field_type == .pointer and field.field_type.pointer.is_optional) {
+        // pointer nullability could be here or above
+        try writer.writeAll(" = null");
+    }
+}
+
+fn isFeatureStruct(name: []const u8, maybe_extends: ?[]const []const u8) bool {
+    if (std.mem.eql(u8, name, "VkPhysicalDeviceFeatures")) return true;
+    if (maybe_extends) |extends| {
+        return for (extends) |extend| {
+            if (mem.eql(u8, extend, "VkDeviceCreateInfo")) break true;
+        } else false;
+    }
+    return false;
+}
+
+fn renderEnumFieldName(writer: std.ArrayList(u8).Writer, name: []const u8, field_name: []const u8) !void {
+    try writeIdentifierWithCase(writer, .snake, try extractEnumFieldName(name, field_name));
+}
+
+fn renderEnumeration(writer: anytype, name: []const u8, enumeration: reg.Enum) !void {
+    if (enumeration.is_bitmask) {
+        try renderBitmaskBits(writer, name, enumeration);
+        return;
     }
 
-    fn isFeatureStruct(name: []const u8, maybe_extends: ?[]const []const u8) bool {
-        if (std.mem.eql(u8, name, "VkPhysicalDeviceFeatures")) return true;
-        if (maybe_extends) |extends| {
-            return for (extends) |extend| {
-                if (mem.eql(u8, extend, "VkDeviceCreateInfo")) break true;
-            } else false;
+    try writer.writeAll("pub const ");
+    try renderName(writer, name);
+    try writer.writeAll(" = enum(i32) {");
+
+    for (enumeration.fields) |field| {
+        if (field.value == .alias)
+            continue;
+
+        try renderEnumFieldName(writer, name, field.name);
+        switch (field.value) {
+            .int => |int| try writer.print(" = {}, ", .{int}),
+            .bitpos => |pos| try writer.print(" = 1 << {}, ", .{pos}),
+            .bit_vector => |bv| try writer.print("= 0x{X}, ", .{bv}),
+            .alias => unreachable,
         }
-        return false;
     }
 
-    fn renderEnumFieldName(writer: std.ArrayList(u8).Writer, name: []const u8, field_name: []const u8) !void {
-        try writeIdentifierWithCase(writer, .snake, try extractEnumFieldName(name, field_name));
+    try writer.writeAll("_,");
+
+    for (enumeration.fields) |field| {
+        if (field.value != .alias or field.value.alias.is_compat_alias)
+            continue;
+
+        try writer.writeAll("pub const ");
+        try renderEnumFieldName(writer, name, field.name);
+        try writer.writeAll(" = ");
+        try renderName(writer, name);
+        try writer.writeByte('.');
+        try renderEnumFieldName(writer, name, field.value.alias.name);
+        try writer.writeAll(";\n");
     }
 
-    fn renderEnumeration(writer: anytype, name: []const u8, enumeration: reg.Enum) !void {
-        if (enumeration.is_bitmask) {
-            try renderBitmaskBits(writer, name, enumeration);
-            return;
+    try writer.writeAll("};\n");
+}
+
+fn bitmaskFlagsType(bitwidth: u8) ![]const u8 {
+    return switch (bitwidth) {
+        32 => "Flags",
+        64 => "Flags64",
+        else => return error.InvalidRegistry,
+    };
+}
+
+fn renderBitmaskBits(writer: anytype, name: []const u8, bits: reg.Enum) !void {
+    try writer.writeAll("pub const ");
+    try renderName(writer, name);
+    const flags_type = try bitmaskFlagsType(bits.bitwidth);
+    try writer.print(" = packed struct({s}) {{", .{flags_type});
+
+    const bitflag_name = (try extractBitflagName(name)) orelse return error.InvalidRegistry;
+
+    if (bits.fields.len == 0) {
+        try writer.print("_reserved_bits: {s} = 0,", .{flags_type});
+    } else {
+        var flags_by_bitpos = [_]?[]const u8{null} ** 64;
+        for (bits.fields) |field| {
+            if (field.value == .bitpos) {
+                flags_by_bitpos[field.value.bitpos] = field.name;
+            }
         }
+
+        for (flags_by_bitpos[0..bits.bitwidth], 0..) |maybe_flag_name, bitpos| {
+            if (maybe_flag_name) |flag_name| {
+                const field_name = try extractBitflagFieldName(bitflag_name, flag_name);
+                try writeIdentifierWithCase(writer, .snake, field_name);
+            } else {
+                try writer.print("_reserved_bit_{}", .{bitpos});
+            }
+
+            try writer.writeAll(": bool = false,");
+        }
+    }
+    try renderFlagFunctions(writer, name, "FlagsMixin", flag_functions, null);
+    try writer.writeAll("};\n");
+}
+
+fn renderBitmask(writer: std.ArrayList(u8).Writer, name: []const u8, bitmask: reg.Bitmask) !void {
+    if (bitmask.bits_enum == null) {
+        // The bits structure is generated by renderBitmaskBits, but that wont
+        // output flags with no associated bits type.
+
+        const flags_type = try bitmaskFlagsType(bitmask.bitwidth);
 
         try writer.writeAll("pub const ");
         try renderName(writer, name);
-        try writer.writeAll(" = enum(i32) {");
-
-        for (enumeration.fields) |field| {
-            if (field.value == .alias)
-                continue;
-
-            try renderEnumFieldName(writer, name, field.name);
-            switch (field.value) {
-                .int => |int| try writer.print(" = {}, ", .{int}),
-                .bitpos => |pos| try writer.print(" = 1 << {}, ", .{pos}),
-                .bit_vector => |bv| try writer.print("= 0x{X}, ", .{bv}),
-                .alias => unreachable,
-            }
-        }
-
-        try writer.writeAll("_,");
-
-        for (enumeration.fields) |field| {
-            if (field.value != .alias or field.value.alias.is_compat_alias)
-                continue;
-
-            try writer.writeAll("pub const ");
-            try renderEnumFieldName(writer, name, field.name);
-            try writer.writeAll(" = ");
-            try renderName(writer, name);
-            try writer.writeByte('.');
-            try renderEnumFieldName(writer, name, field.value.alias.name);
-            try writer.writeAll(";\n");
-        }
-
-        try writer.writeAll("};\n");
-    }
-
-    fn bitmaskFlagsType(bitwidth: u8) ![]const u8 {
-        return switch (bitwidth) {
-            32 => "Flags",
-            64 => "Flags64",
-            else => return error.InvalidRegistry,
-        };
-    }
-
-    fn renderBitmaskBits(writer: anytype, name: []const u8, bits: reg.Enum) !void {
-        try writer.writeAll("pub const ");
-        try renderName(writer, name);
-        const flags_type = try bitmaskFlagsType(bits.bitwidth);
-        try writer.print(" = packed struct({s}) {{", .{flags_type});
-
-        const bitflag_name = (try extractBitflagName(name)) orelse return error.InvalidRegistry;
-
-        if (bits.fields.len == 0) {
-            try writer.print("_reserved_bits: {s} = 0,", .{flags_type});
-        } else {
-            var flags_by_bitpos = [_]?[]const u8{null} ** 64;
-            for (bits.fields) |field| {
-                if (field.value == .bitpos) {
-                    flags_by_bitpos[field.value.bitpos] = field.name;
-                }
-            }
-
-            for (flags_by_bitpos[0..bits.bitwidth], 0..) |maybe_flag_name, bitpos| {
-                if (maybe_flag_name) |flag_name| {
-                    const field_name = try extractBitflagFieldName(bitflag_name, flag_name);
-                    try writeIdentifierWithCase(writer, .snake, field_name);
-                } else {
-                    try writer.print("_reserved_bit_{}", .{bitpos});
-                }
-
-                try writer.writeAll(": bool = false,");
-            }
-        }
+        try writer.print(
+            \\ = packed struct {{
+            \\_reserved_bits: {s} = 0,
+        , .{flags_type});
         try renderFlagFunctions(writer, name, "FlagsMixin", flag_functions, null);
         try writer.writeAll("};\n");
     }
+}
 
-    fn renderBitmask(writer: std.ArrayList(u8).Writer, name: []const u8, bitmask: reg.Bitmask) !void {
-        if (bitmask.bits_enum == null) {
-            // The bits structure is generated by renderBitmaskBits, but that wont
-            // output flags with no associated bits type.
+fn renderFlagFunctions(
+    writer: anytype,
+    name: []const u8,
+    mixin: []const u8,
+    functions: []const []const u8,
+    name_suffix: ?[]const u8,
+) !void {
+    try writer.writeAll("\n");
+    for (functions) |function| {
+        try writer.print("pub const {s} = {s}(", .{ function, mixin });
+        try renderName(writer, name);
+        try writer.print("{s}).{s};\n", .{ name_suffix orelse "", function });
+    }
+    try writer.writeAll("pub const format = FlagFormatMixin(");
+    try renderName(writer, name);
+    try writer.print("{s}).format;\n", .{name_suffix orelse ""});
+}
 
-            const flags_type = try bitmaskFlagsType(bitmask.bitwidth);
+fn renderHandle(writer: std.ArrayList(u8).Writer, name: []const u8, handle: reg.Handle) !void {
+    const backing_type: []const u8 = if (handle.is_dispatchable) "usize" else "u64";
 
-            try writer.writeAll("pub const ");
-            try renderName(writer, name);
-            try writer.print(
-                \\ = packed struct {{
-                \\_reserved_bits: {s} = 0,
-            , .{flags_type});
-            try renderFlagFunctions(writer, name, "FlagsMixin", flag_functions, null);
-            try writer.writeAll("};\n");
-        }
+    try writer.writeAll("pub const ");
+    try renderName(writer, name);
+    try writer.print(" = enum({s}) {{null_handle = 0, _}};\n", .{backing_type});
+}
+
+fn renderAlias(writer: std.ArrayList(u8).Writer, name: []const u8, alias: reg.Alias) !void {
+    if (alias.target == .other_command) {
+        return;
+    } else if ((try extractBitflagName(name)) != null) {
+        // Don't make aliases of the bitflag names, as those are replaced by just the flags type
+        return;
     }
 
-    fn renderFlagFunctions(
-        writer: anytype,
-        name: []const u8,
-        mixin: []const u8,
-        functions: []const []const u8,
-        name_suffix: ?[]const u8,
-    ) !void {
-        try writer.writeAll("\n");
-        for (functions) |function| {
-            try writer.print("pub const {s} = {s}(", .{ function, mixin });
-            try renderName(writer, name);
-            try writer.print("{s}).{s};\n", .{ name_suffix orelse "", function });
-        }
-        try writer.writeAll("pub const format = FlagFormatMixin(");
-        try renderName(writer, name);
-        try writer.print("{s}).format;\n", .{name_suffix orelse ""});
+    try writer.writeAll("pub const ");
+    try renderName(writer, name);
+    try writer.writeAll(" = ");
+    try renderName(writer, alias.name);
+    try writer.writeAll(";\n");
+}
+
+fn renderExternal(writer: std.ArrayList(u8).Writer, name: []const u8) !void {
+    try writer.writeAll("pub const ");
+    try renderName(writer, name);
+    try writer.writeAll(" = opaque {};\n");
+}
+
+fn renderForeign(writer: std.ArrayList(u8).Writer, name: []const u8, foreign: reg.Foreign) !void {
+    if (mem.eql(u8, foreign.depends, "vk_platform") or
+        builtin_types.get(name) != null)
+    {
+        return; // Skip built-in types, they are handled differently
     }
 
-    fn renderHandle(writer: std.ArrayList(u8).Writer, name: []const u8, handle: reg.Handle) !void {
-        const backing_type: []const u8 = if (handle.is_dispatchable) "usize" else "u64";
+    try writer.writeAll("pub const ");
+    try writeIdentifier(writer, name);
+    try writer.print(" = if (@hasDecl(root, \"{s}\")) root.", .{name});
+    try writeIdentifier(writer, name);
+    try writer.writeAll(" else ");
 
-        try writer.writeAll("pub const ");
-        try renderName(writer, name);
-        try writer.print(" = enum({s}) {{null_handle = 0, _}};\n", .{backing_type});
-    }
-
-    fn renderAlias(writer: std.ArrayList(u8).Writer, name: []const u8, alias: reg.Alias) !void {
-        if (alias.target == .other_command) {
-            return;
-        } else if ((try extractBitflagName(name)) != null) {
-            // Don't make aliases of the bitflag names, as those are replaced by just the flags type
-            return;
-        }
-
-        try writer.writeAll("pub const ");
-        try renderName(writer, name);
-        try writer.writeAll(" = ");
-        try renderName(writer, alias.name);
+    if (foreign_types.get(name)) |default| {
+        try writer.writeAll(default);
         try writer.writeAll(";\n");
+    } else {
+        try writer.print("opaque {{}};\n", .{});
     }
+}
 
-    fn renderExternal(writer: std.ArrayList(u8).Writer, name: []const u8) !void {
-        try writer.writeAll("pub const ");
-        try renderName(writer, name);
-        try writer.writeAll(" = opaque {};\n");
-    }
+fn renderTypedef(writer: std.ArrayList(u8).Writer, name: []const u8, type_info: reg.TypeInfo) !void {
+    try writer.writeAll("pub const ");
+    try renderName(writer, name);
+    try writer.writeAll(" = ");
+    try renderTypeInfo(writer, type_info);
+    try writer.writeAll(";\n");
+}
 
-    fn renderForeign(writer: std.ArrayList(u8).Writer, name: []const u8, foreign: reg.Foreign) !void {
-        if (mem.eql(u8, foreign.depends, "vk_platform") or
-            builtin_types.get(name) != null)
-        {
-            return; // Skip built-in types, they are handled differently
+fn renderCommandPtrName(writer: std.ArrayList(u8).Writer, name: []const u8) !void {
+    try writeIdentifierFmt(writer, "Pfn{s}", .{trimVkNamespace(name)});
+}
+
+fn renderCommandPtrs(self: *Self, writer: anytype) !void {
+    for (self.decls_by_name.keys(), self.decls_by_name.values()) |name, decl_type| {
+        switch (decl_type) {
+            .command => {
+                try writer.writeAll("pub const ");
+                try renderCommandPtrName(writer, name);
+                try writer.writeAll(" = ");
+                try renderCommandPtr(writer, decl_type.command, false);
+                try writer.writeAll(";\n");
+            },
+            .alias => |alias| if (alias.target == .other_command) {
+                try writer.writeAll("pub const ");
+                try renderCommandPtrName(writer, name);
+                try writer.writeAll(" = ");
+                try renderCommandPtrName(writer, alias.name);
+                try writer.writeAll(";\n");
+            },
+            else => {},
         }
+    }
+}
 
+fn renderFeatureInfo(self: *Self, writer: anytype) !void {
+    try writer.writeAll(
+        \\pub const features = struct {
+        \\
+    );
+    for (self.registry.features) |feature| {
         try writer.writeAll("pub const ");
-        try writeIdentifier(writer, name);
-        try writer.print(" = if (@hasDecl(root, \"{s}\")) root.", .{name});
-        try writeIdentifier(writer, name);
-        try writer.writeAll(" else ");
+        try writeIdentifierWithCase(writer, .snake, trimVkNamespace(feature.name));
+        try writer.writeAll("= ApiInfo {\n");
+        try writer.print(".name = \"{s}\", .version = makeApiVersion(0, {}, {}, 0),\n}};\n", .{
+            trimVkNamespace(feature.name),
+            feature.level.major,
+            feature.level.minor,
+        });
+    }
 
-        if (foreign_types.get(name)) |default| {
-            try writer.writeAll(default);
-            try writer.writeAll(";\n");
+    try writer.writeAll("};\n");
+}
+
+fn renderExtensionInfo(self: *Self, writer: std.ArrayList(u8).Writer) !void {
+    try writer.writeAll(
+        \\pub const extensions = struct {
+        \\
+    );
+    for (self.registry.extensions) |ext| {
+        try writer.writeAll("pub const ");
+        if (ext.extension_type == .video) {
+            // These are already in the right form, and the auto-casing style transformer
+            // is prone to messing up these names.
+            try writeIdentifier(writer, trimVkNamespace(ext.name));
         } else {
-            try writer.print("opaque {{}};\n", .{});
+            try writeIdentifierWithCase(writer, .snake, trimVkNamespace(ext.name));
         }
-    }
-
-    fn renderTypedef(writer: std.ArrayList(u8).Writer, name: []const u8, type_info: reg.TypeInfo) !void {
-        try writer.writeAll("pub const ");
-        try renderName(writer, name);
-        try writer.writeAll(" = ");
-        try renderTypeInfo(writer, type_info);
-        try writer.writeAll(";\n");
-    }
-
-    fn renderCommandPtrName(writer: std.ArrayList(u8).Writer, name: []const u8) !void {
-        try writeIdentifierFmt(writer, "Pfn{s}", .{trimVkNamespace(name)});
-    }
-
-    fn renderCommandPtrs(self: *Self, writer: anytype) !void {
-        for (self.decls_by_name.keys(), self.decls_by_name.values()) |name, decl_type| {
-            switch (decl_type) {
-                .command => {
-                    try writer.writeAll("pub const ");
-                    try renderCommandPtrName(writer, name);
-                    try writer.writeAll(" = ");
-                    try renderCommandPtr(writer, decl_type.command, false);
-                    try writer.writeAll(";\n");
-                },
-                .alias => |alias| if (alias.target == .other_command) {
-                    try writer.writeAll("pub const ");
-                    try renderCommandPtrName(writer, name);
-                    try writer.writeAll(" = ");
-                    try renderCommandPtrName(writer, alias.name);
-                    try writer.writeAll(";\n");
-                },
-                else => {},
-            }
+        try writer.writeAll("= ApiInfo {\n");
+        try writer.print(".name = \"{s}\", .version = ", .{ext.name});
+        switch (ext.version) {
+            .int => |version| try writer.print("makeApiVersion(0, {}, 0, 0)", .{version}),
+            // This should be the same as in self.renderApiConstant.
+            // We assume that this is already a vk.Version type.
+            .alias => |alias| try renderName(writer, alias),
+            .unknown => try writer.writeAll("makeApiVersion(0, 0, 0, 0)"),
         }
+        try writer.writeAll(",};\n");
     }
+    try writer.writeAll("};\n");
+}
 
-    fn renderFeatureInfo(self: *Self, writer: anytype) !void {
-        try writer.writeAll(
-            \\pub const features = struct {
-            \\
-        );
-        for (self.registry.features) |feature| {
-            try writer.writeAll("pub const ");
-            try writeIdentifierWithCase(writer, .snake, trimVkNamespace(feature.name));
-            try writer.writeAll("= ApiInfo {\n");
-            try writer.print(".name = \"{s}\", .version = makeApiVersion(0, {}, {}, 0),\n}};\n", .{
-                trimVkNamespace(feature.name),
-                feature.level.major,
-                feature.level.minor,
-            });
-        }
+fn renderDispatchTables(self: *Self, writer: anytype) !void {
+    try renderDispatchTable(self, writer, .base);
+    try renderDispatchTable(self, writer, .instance);
+    try renderDispatchTable(self, writer, .device);
+}
 
-        try writer.writeAll("};\n");
-    }
+fn renderDispatchTable(self: *Self, writer: anytype, dispatch_type: CommandDispatchType) !void {
+    try writer.print(
+        "pub const {s}Dispatch = struct {{\n",
+        .{dispatch_type.name()},
+    );
 
-    fn renderExtensionInfo(self: *Self, writer: std.ArrayList(u8).Writer) !void {
-        try writer.writeAll(
-            \\pub const extensions = struct {
-            \\
-        );
-        for (self.registry.extensions) |ext| {
-            try writer.writeAll("pub const ");
-            if (ext.extension_type == .video) {
-                // These are already in the right form, and the auto-casing style transformer
-                // is prone to messing up these names.
-                try writeIdentifier(writer, trimVkNamespace(ext.name));
-            } else {
-                try writeIdentifierWithCase(writer, .snake, trimVkNamespace(ext.name));
-            }
-            try writer.writeAll("= ApiInfo {\n");
-            try writer.print(".name = \"{s}\", .version = ", .{ext.name});
-            switch (ext.version) {
-                .int => |version| try writer.print("makeApiVersion(0, {}, 0, 0)", .{version}),
-                // This should be the same as in self.renderApiConstant.
-                // We assume that this is already a vk.Version type.
-                .alias => |alias| try renderName(writer, alias),
-                .unknown => try writer.writeAll("makeApiVersion(0, 0, 0, 0)"),
-            }
-            try writer.writeAll(",};\n");
-        }
-        try writer.writeAll("};\n");
-    }
-
-    fn renderDispatchTables(self: *Self, writer: anytype) !void {
-        try self.renderDispatchTable(writer, .base);
-        try self.renderDispatchTable(writer, .instance);
-        try self.renderDispatchTable(writer, .device);
-    }
-
-    fn renderDispatchTable(self: *Self, writer: anytype, dispatch_type: CommandDispatchType) !void {
-        try writer.print(
-            "pub const {s}Dispatch = struct {{\n",
-            .{dispatch_type.name()},
-        );
-
-        for (self.decls_by_name.keys(), self.decls_by_name.values()) |name, decl_type| {
-            const final_decl_type = self.resolveAlias(decl_type) catch continue;
-            const command = switch (final_decl_type) {
-                .command => |cmd| cmd,
-                else => continue,
-            };
-
-            if (classifyCommandDispatch(name, command) != dispatch_type) {
-                continue;
-            }
-
-            try writeIdentifier(writer, name);
-            try writer.writeAll(": ?");
-            try renderCommandPtrName(writer, name);
-            try writer.writeAll(" = null,\n");
-        }
-
-        try writer.writeAll("};\n");
-    }
-
-    fn renderWrappers(self: *Self, writer: anytype) !void {
-        try writer.writeAll(command_flags_mixin);
-        try self.renderWrappersOfDispatchType(writer, .base);
-        try self.renderWrappersOfDispatchType(writer, .instance);
-        try self.renderWrappersOfDispatchType(writer, .device);
-    }
-
-    fn renderWrappersOfDispatchType(self: *Self, writer: anytype, dispatch_type: CommandDispatchType) !void {
-        const name = dispatch_type.name();
-
-        try writer.print(
-            \\pub const {0s}Wrapper = {0s}WrapperWithCustomDispatch({0s}Dispatch);
-            \\pub fn {0s}WrapperWithCustomDispatch(DispatchType: type) type {{
-            \\    return struct {{
-            \\        const Self = @This();
-            \\        pub const Dispatch = DispatchType;
-            \\
-            \\        dispatch: Dispatch,
-            \\
-        , .{name});
-
-        try renderWrapperLoader(writer, dispatch_type);
-
-        for (self.registry.decls) |decl| {
-            // If the target type does not exist, it was likely an empty enum -
-            // assume spec is correct and that this was not a function alias.
-            const decl_type = self.resolveAlias(decl.decl_type) catch continue;
-            const command = switch (decl_type) {
-                .command => |cmd| cmd,
-                else => continue,
-            };
-
-            if (classifyCommandDispatch(decl.name, command) != dispatch_type) {
-                continue;
-            }
-            // Note: If this decl is an alias, generate a full wrapper instead of simply an
-            // alias like `const old = new;`. This ensures that Vulkan bindings generated
-            // for newer versions of vulkan can still invoke extension behavior on older
-            // implementations.
-            try self.renderWrapper(writer, decl.name, command);
-            if (enumerate_functions.has(decl.name)) {
-                try self.renderWrapperAlloc(writer, decl.name, command);
-            }
-        }
-
-        try writer.writeAll("};}\n");
-    }
-
-    fn renderWrapperLoader(writer: std.ArrayList(u8).Writer, dispatch_type: CommandDispatchType) !void {
-        const params = switch (dispatch_type) {
-            .base => "loader: anytype",
-            .instance => "instance: Instance, loader: anytype",
-            .device => "device: Device, loader: anytype",
+    for (self.decls_by_name.keys(), self.decls_by_name.values()) |name, decl_type| {
+        const final_decl_type = self.resolveAlias(decl_type) catch continue;
+        const command = switch (final_decl_type) {
+            .command => |cmd| cmd,
+            else => continue,
         };
 
-        const loader_first_arg = switch (dispatch_type) {
-            .base => "Instance.null_handle",
-            .instance => "instance",
-            .device => "device",
+        if (classifyCommandDispatch(name, command) != dispatch_type) {
+            continue;
+        }
+
+        try writeIdentifier(writer, name);
+        try writer.writeAll(": ?");
+        try renderCommandPtrName(writer, name);
+        try writer.writeAll(" = null,\n");
+    }
+
+    try writer.writeAll("};\n");
+}
+
+fn renderWrappers(self: *Self, writer: anytype) !void {
+    try writer.writeAll(command_flags_mixin);
+    try renderWrappersOfDispatchType(self, writer, .base);
+    try renderWrappersOfDispatchType(self, writer, .instance);
+    try renderWrappersOfDispatchType(self, writer, .device);
+}
+
+fn renderWrappersOfDispatchType(self: *Self, writer: anytype, dispatch_type: CommandDispatchType) !void {
+    const name = dispatch_type.name();
+
+    try writer.print(
+        \\pub const {0s}Wrapper = {0s}WrapperWithCustomDispatch({0s}Dispatch);
+        \\pub fn {0s}WrapperWithCustomDispatch(DispatchType: type) type {{
+        \\    return struct {{
+        \\        const Self = @This();
+        \\        pub const Dispatch = DispatchType;
+        \\
+        \\        dispatch: Dispatch,
+        \\
+    , .{name});
+
+    try renderWrapperLoader(writer, dispatch_type);
+
+    for (self.registry.decls) |decl| {
+        // If the target type does not exist, it was likely an empty enum -
+        // assume spec is correct and that this was not a function alias.
+        const decl_type = self.resolveAlias(decl.decl_type) catch continue;
+        const command = switch (decl_type) {
+            .command => |cmd| cmd,
+            else => continue,
         };
 
-        @setEvalBranchQuota(2000);
-
-        try writer.print(
-            \\pub fn load({[params]s}) Self {{
-            \\    var self: Self = .{{ .dispatch = .{{}} }};
-            \\    inline for (std.meta.fields(Dispatch)) |field| {{
-            \\        const cmd_ptr = loader({[first_arg]s}, field.name.ptr) orelse undefined;
-            \\        @field(self.dispatch, field.name) = @ptrCast(cmd_ptr);
-            \\    }}
-            \\    return self;
-            \\}}
-        , .{ .params = params, .first_arg = loader_first_arg });
+        if (classifyCommandDispatch(decl.name, command) != dispatch_type) {
+            continue;
+        }
+        // Note: If this decl is an alias, generate a full wrapper instead of simply an
+        // alias like `const old = new;`. This ensures that Vulkan bindings generated
+        // for newer versions of vulkan can still invoke extension behavior on older
+        // implementations.
+        try renderWrapper(self, writer, decl.name, command);
+        if (enumerate_functions.has(decl.name)) {
+            try renderWrapperAlloc(self, writer, decl.name, command);
+        }
     }
 
-    fn renderProxies(self: *Self, writer: anytype) !void {
-        try self.renderProxy(writer, .instance, "VkInstance", true);
-        try self.renderProxy(writer, .device, "VkDevice", true);
-        try self.renderProxy(writer, .device, "VkCommandBuffer", false);
-        try self.renderProxy(writer, .device, "VkQueue", false);
-    }
+    try writer.writeAll("};}\n");
+}
 
-    fn renderProxy(
-        self: *Self,
-        writer: anytype,
-        dispatch_type: CommandDispatchType,
-        dispatch_handle: []const u8,
-        also_add_other_commands: bool,
-    ) !void {
-        const loader_name = dispatch_type.name();
-
-        try writer.print(
-            \\pub const {0s}Proxy = {0s}ProxyWithCustomDispatch({1s}Dispatch);
-            \\pub fn {0s}ProxyWithCustomDispatch(DispatchType: type) type {{
-            \\    return struct {{
-            \\        const Self = @This();
-            \\        pub const Wrapper = {1s}WrapperWithCustomDispatch(DispatchType);
-            \\
-            \\        handle: {0s},
-            // Note: This is a pointer because in the past there were some performance
-            // issues with putting an object and vtable in the same structure. This also
-            // affected std.mem.Allocator, which is why its like that too.
-            \\    wrapper: *const Wrapper,
-            \\
-            \\    pub fn init(handle: {0s}, wrapper: *const Wrapper) Self {{
-            \\        return .{{
-            \\            .handle = handle,
-            \\            .wrapper = wrapper,
-            \\        }};
-            \\    }}
-        , .{ trimVkNamespace(dispatch_handle), loader_name });
-
-        for (self.registry.decls) |decl| {
-            const decl_type = self.resolveAlias(decl.decl_type) catch continue;
-            const command = switch (decl_type) {
-                .command => |cmd| cmd,
-                else => continue,
-            };
-
-            if (classifyCommandDispatch(decl.name, command) != dispatch_type) {
-                continue;
-            }
-
-            switch (command.params[0].param_type) {
-                .name => |name| {
-                    const skip = blk: {
-                        if (mem.eql(u8, name, dispatch_handle)) {
-                            break :blk false;
-                        }
-
-                        break :blk !also_add_other_commands;
-                    };
-
-                    if (skip) continue;
-                },
-                else => continue, // Not a dispatchable handle
-            }
-
-            try self.renderProxyCommand(writer, decl.name, command, dispatch_handle);
-            if (enumerate_functions.has(decl.name)) {
-                try self.renderProxyCommandAlloc(writer, decl.name, command, dispatch_handle);
-            }
-        }
-
-        try writer.writeAll(
-            \\    };
-            \\}
-        );
-    }
-
-    fn renderProxyCommand(
-        self: *Self,
-        writer: anytype,
-        name: []const u8,
-        command: reg.Command,
-        dispatch_handle: []const u8,
-    ) !void {
-        const returns_vk_result = command.return_type.* == .name and mem.eql(u8, command.return_type.name, "VkResult");
-        const returns = try self.extractReturns(command);
-
-        if (returns_vk_result) {
-            try writer.writeAll("pub const ");
-            try renderErrorSetName(writer, name);
-            try writer.writeAll(" = Wrapper.");
-            try renderErrorSetName(writer, name);
-            try writer.writeAll(";\n");
-        }
-
-        if (returns.len > 1) {
-            try writer.writeAll("pub const ");
-            try renderReturnStructName(writer, name);
-            try writer.writeAll(" = Wrapper.");
-            try renderReturnStructName(writer, name);
-            try writer.writeAll(";\n");
-        }
-
-        try self.renderWrapperPrototype(writer, name, command, returns, dispatch_handle, .proxy);
-
-        try writer.writeAll(
-            \\{
-            \\return self.wrapper.
-        );
-        try writeIdentifierWithCase(writer, .camel, trimVkNamespace(name));
-        try writer.writeByte('(');
-
-        for (command.params) |param| {
-            switch (try self.classifyParam(param)) {
-                .out_pointer => continue,
-                .dispatch_handle => {
-                    if (mem.eql(u8, param.param_type.name, dispatch_handle)) {
-                        try writer.writeAll("self.handle");
-                    } else {
-                        try writeIdentifierWithCase(writer, .snake, param.name);
-                    }
-                },
-                else => {
-                    try writeIdentifierWithCase(writer, .snake, param.name);
-                },
-            }
-            try writer.writeAll(", ");
-        }
-
-        try writer.writeAll(
-            \\);
-            \\}
-            \\
-        );
-    }
-
-    // vkFooKHR => vkFooAllocKHR
-    fn makeAllocWrapperName(self: *Self, wrapped_name: []const u8) ![]const u8 {
-        const tag = id_render.getAuthorTag(wrapped_name) orelse "";
-        const base_len = wrapped_name.len - tag.len;
-        return std.mem.concat(self.allocator, u8, &.{ wrapped_name[0..base_len], "Alloc", tag });
-    }
-
-    fn renderProxyCommandAlloc(
-        self: *Self,
-        writer: anytype,
-        wrapped_name: []const u8,
-        command: reg.Command,
-        dispatch_handle: []const u8,
-    ) !void {
-        const returns_vk_result = command.return_type.* == .name and mem.eql(u8, command.return_type.name, "VkResult");
-
-        const name = try self.makeAllocWrapperName(wrapped_name);
-        defer self.allocator.free(name);
-
-        if (command.params.len < 2) {
-            return error.InvalidRegistry;
-        }
-        const params = command.params[0 .. command.params.len - 2];
-        const data_type = try getEnumerateFunctionDataType(command);
-
-        if (returns_vk_result) {
-            try writer.writeAll("pub const ");
-            try renderErrorSetName(writer, name);
-            try writer.writeAll(" = Wrapper.");
-            try renderErrorSetName(writer, name);
-            try writer.writeAll(";\n");
-        }
-
-        try self.renderAllocWrapperPrototype(writer, name, params, returns_vk_result, data_type, dispatch_handle, .proxy);
-        try writer.writeAll(
-            \\{
-            \\return self.wrapper.
-        );
-        try writeIdentifierWithCase(writer, .camel, trimVkNamespace(name));
-        try writer.writeByte('(');
-
-        for (params) |param| {
-            switch (try self.classifyParam(param)) {
-                .out_pointer => return error.InvalidRegistry,
-                .dispatch_handle => {
-                    if (mem.eql(u8, param.param_type.name, dispatch_handle)) {
-                        try writer.writeAll("self.handle");
-                    } else {
-                        try writeIdentifierWithCase(writer, .snake, param.name);
-                    }
-                },
-                else => {
-                    try writeIdentifierWithCase(writer, .snake, param.name);
-                },
-            }
-            try writer.writeAll(", ");
-        }
-
-        try writer.writeAll(
-            \\allocator,);
-            \\}
-            \\
-        );
-    }
-
-    fn derefName(name: []const u8) []const u8 {
-        var it = id_render.SegmentIterator.init(name);
-        return if (mem.eql(u8, it.next().?, "p"))
-            name[1..]
-        else
-            name;
-    }
-
-    const WrapperKind = enum {
-        wrapper,
-        proxy,
+fn renderWrapperLoader(writer: std.ArrayList(u8).Writer, dispatch_type: CommandDispatchType) !void {
+    const params = switch (dispatch_type) {
+        .base => "loader: anytype",
+        .instance => "instance: Instance, loader: anytype",
+        .device => "device: Device, loader: anytype",
     };
 
-    fn renderWrapperName(
-        writer: std.ArrayList(u8).Writer,
-        name: []const u8,
-        dispatch_handle: []const u8,
-        kind: WrapperKind,
-    ) !void {
-        const trimmed_name = switch (kind) {
-            .wrapper => trimVkNamespace(name),
-            .proxy => blk: {
-                // Strip additional namespaces: queue for VkQueue and cmd for VkCommandBuffer
-                const no_vk = trimVkNamespace(name);
-                const additional_namespace = additional_namespaces.get(dispatch_handle) orelse break :blk no_vk;
-                if (std.mem.startsWith(u8, no_vk, additional_namespace)) {
-                    break :blk no_vk[additional_namespace.len..];
-                }
+    const loader_first_arg = switch (dispatch_type) {
+        .base => "Instance.null_handle",
+        .instance => "instance",
+        .device => "device",
+    };
 
-                break :blk no_vk;
-            },
+    @setEvalBranchQuota(2000);
+
+    try writer.print(
+        \\pub fn load({[params]s}) Self {{
+        \\    var self: Self = .{{ .dispatch = .{{}} }};
+        \\    inline for (std.meta.fields(Dispatch)) |field| {{
+        \\        const cmd_ptr = loader({[first_arg]s}, field.name.ptr) orelse undefined;
+        \\        @field(self.dispatch, field.name) = @ptrCast(cmd_ptr);
+        \\    }}
+        \\    return self;
+        \\}}
+    , .{ .params = params, .first_arg = loader_first_arg });
+}
+
+fn renderProxies(self: *Self, writer: anytype) !void {
+    try renderProxy(self, writer, .instance, "VkInstance", true);
+    try renderProxy(self, writer, .device, "VkDevice", true);
+    try renderProxy(self, writer, .device, "VkCommandBuffer", false);
+    try renderProxy(self, writer, .device, "VkQueue", false);
+}
+
+fn renderProxy(
+    self: *Self,
+    writer: anytype,
+    dispatch_type: CommandDispatchType,
+    dispatch_handle: []const u8,
+    also_add_other_commands: bool,
+) !void {
+    const loader_name = dispatch_type.name();
+
+    try writer.print(
+        \\pub const {0s}Proxy = {0s}ProxyWithCustomDispatch({1s}Dispatch);
+        \\pub fn {0s}ProxyWithCustomDispatch(DispatchType: type) type {{
+        \\    return struct {{
+        \\        const Self = @This();
+        \\        pub const Wrapper = {1s}WrapperWithCustomDispatch(DispatchType);
+        \\
+        \\        handle: {0s},
+        // Note: This is a pointer because in the past there were some performance
+        // issues with putting an object and vtable in the same structure. This also
+        // affected std.mem.Allocator, which is why its like that too.
+        \\    wrapper: *const Wrapper,
+        \\
+        \\    pub fn init(handle: {0s}, wrapper: *const Wrapper) Self {{
+        \\        return .{{
+        \\            .handle = handle,
+        \\            .wrapper = wrapper,
+        \\        }};
+        \\    }}
+    , .{ trimVkNamespace(dispatch_handle), loader_name });
+
+    for (self.registry.decls) |decl| {
+        const decl_type = self.resolveAlias(decl.decl_type) catch continue;
+        const command = switch (decl_type) {
+            .command => |cmd| cmd,
+            else => continue,
         };
-        try writeIdentifierWithCase(writer, .camel, trimmed_name);
+
+        if (classifyCommandDispatch(decl.name, command) != dispatch_type) {
+            continue;
+        }
+
+        switch (command.params[0].param_type) {
+            .name => |name| {
+                const skip = blk: {
+                    if (mem.eql(u8, name, dispatch_handle)) {
+                        break :blk false;
+                    }
+
+                    break :blk !also_add_other_commands;
+                };
+
+                if (skip) continue;
+            },
+            else => continue, // Not a dispatchable handle
+        }
+
+        try renderProxyCommand(self, writer, decl.name, command, dispatch_handle);
+        if (enumerate_functions.has(decl.name)) {
+            try renderProxyCommandAlloc(self, writer, decl.name, command, dispatch_handle);
+        }
     }
 
-    fn renderWrapperParam(writer: anytype, param: reg.Command.Param) !void {
-        try writeIdentifierWithCase(writer, .snake, param.name);
-        try writer.writeAll(": ");
-        try renderTypeInfo(writer, param.param_type);
+    try writer.writeAll(
+        \\    };
+        \\}
+    );
+}
+
+fn renderProxyCommand(
+    self: *Self,
+    writer: anytype,
+    name: []const u8,
+    command: reg.Command,
+    dispatch_handle: []const u8,
+) !void {
+    const returns_vk_result = command.return_type.* == .name and mem.eql(u8, command.return_type.name, "VkResult");
+    const returns = try extractReturns(self, command);
+
+    if (returns_vk_result) {
+        try writer.writeAll("pub const ");
+        try renderErrorSetName(writer, name);
+        try writer.writeAll(" = Wrapper.");
+        try renderErrorSetName(writer, name);
+        try writer.writeAll(";\n");
+    }
+
+    if (returns.len > 1) {
+        try writer.writeAll("pub const ");
+        try renderReturnStructName(writer, name);
+        try writer.writeAll(" = Wrapper.");
+        try renderReturnStructName(writer, name);
+        try writer.writeAll(";\n");
+    }
+
+    try renderWrapperPrototype(self, writer, name, command, returns, dispatch_handle, .proxy);
+
+    try writer.writeAll(
+        \\{
+        \\return self.wrapper.
+    );
+    try writeIdentifierWithCase(writer, .camel, trimVkNamespace(name));
+    try writer.writeByte('(');
+
+    for (command.params) |param| {
+        switch (try classifyParam(self, param)) {
+            .out_pointer => continue,
+            .dispatch_handle => {
+                if (mem.eql(u8, param.param_type.name, dispatch_handle)) {
+                    try writer.writeAll("self.handle");
+                } else {
+                    try writeIdentifierWithCase(writer, .snake, param.name);
+                }
+            },
+            else => {
+                try writeIdentifierWithCase(writer, .snake, param.name);
+            },
+        }
         try writer.writeAll(", ");
     }
 
-    fn renderWrapperPrototype(
-        self: *Self,
-        writer: anytype,
-        name: []const u8,
-        command: reg.Command,
-        returns: []const ReturnValue,
-        dispatch_handle: []const u8,
-        kind: WrapperKind,
-    ) !void {
-        try writer.writeAll("pub fn ");
-        try renderWrapperName(writer, name, dispatch_handle, kind);
-        try writer.writeAll("(self: Self, ");
+    try writer.writeAll(
+        \\);
+        \\}
+        \\
+    );
+}
 
-        for (command.params) |param| {
-            const class = try self.classifyParam(param);
-            // Skip the dispatch type for proxying wrappers
-            if (kind == .proxy and class == .dispatch_handle and mem.eql(u8, param.param_type.name, dispatch_handle)) {
-                continue;
-            }
+// vkFooKHR => vkFooAllocKHR
+fn makeAllocWrapperName(self: *Self, wrapped_name: []const u8) ![]const u8 {
+    const tag = id_render.getAuthorTag(wrapped_name) orelse "";
+    const base_len = wrapped_name.len - tag.len;
+    return std.mem.concat(self.allocator, u8, &.{ wrapped_name[0..base_len], "Alloc", tag });
+}
 
-            // This parameter is returned instead.
-            if (class == .out_pointer) {
-                continue;
-            }
+fn renderProxyCommandAlloc(
+    self: *Self,
+    writer: anytype,
+    wrapped_name: []const u8,
+    command: reg.Command,
+    dispatch_handle: []const u8,
+) !void {
+    const returns_vk_result = command.return_type.* == .name and mem.eql(u8, command.return_type.name, "VkResult");
 
-            try renderWrapperParam(writer, param);
-        }
+    const name = try makeAllocWrapperName(self, wrapped_name);
+    defer self.allocator.free(name);
 
-        try writer.writeAll(") ");
+    if (command.params.len < 2) {
+        return error.InvalidRegistry;
+    }
+    const params = command.params[0 .. command.params.len - 2];
+    const data_type = try getEnumerateFunctionDataType(command);
 
-        const returns_vk_result = command.return_type.* == .name and mem.eql(u8, command.return_type.name, "VkResult");
-        if (returns_vk_result) {
-            try renderErrorSetName(writer, name);
-            try writer.writeByte('!');
-        }
-
-        if (returns.len == 1) {
-            try renderTypeInfo(writer, returns[0].return_value_type);
-        } else if (returns.len > 1) {
-            try renderReturnStructName(writer, name);
-        } else {
-            try writer.writeAll("void");
-        }
+    if (returns_vk_result) {
+        try writer.writeAll("pub const ");
+        try renderErrorSetName(writer, name);
+        try writer.writeAll(" = Wrapper.");
+        try renderErrorSetName(writer, name);
+        try writer.writeAll(";\n");
     }
 
-    fn renderWrapperCall(
-        self: *Self,
-        writer: anytype,
-        name: []const u8,
-        command: reg.Command,
-        returns: []const ReturnValue,
-        return_var_name: ?[]const u8,
-    ) !void {
-        try writer.writeAll("self.dispatch.");
-        try writeIdentifier(writer, name);
-        try writer.writeAll(".?(");
+    try renderAllocWrapperPrototype(self, writer, name, params, returns_vk_result, data_type, dispatch_handle, .proxy);
+    try writer.writeAll(
+        \\{
+        \\return self.wrapper.
+    );
+    try writeIdentifierWithCase(writer, .camel, trimVkNamespace(name));
+    try writer.writeByte('(');
 
-        for (command.params) |param| {
-            switch (try self.classifyParam(param)) {
-                .out_pointer => {
-                    try writer.writeByte('&');
-                    try writeIdentifierWithCase(writer, .snake, return_var_name.?);
-                    if (returns.len > 1) {
-                        try writer.writeByte('.');
-                        try writeIdentifierWithCase(writer, .snake, derefName(param.name));
-                    }
-                },
-                else => {
+    for (params) |param| {
+        switch (try classifyParam(self, param)) {
+            .out_pointer => return error.InvalidRegistry,
+            .dispatch_handle => {
+                if (mem.eql(u8, param.param_type.name, dispatch_handle)) {
+                    try writer.writeAll("self.handle");
+                } else {
                     try writeIdentifierWithCase(writer, .snake, param.name);
-                },
-            }
-
-            try writer.writeAll(", ");
+                }
+            },
+            else => {
+                try writeIdentifierWithCase(writer, .snake, param.name);
+            },
         }
-        try writer.writeAll(")");
+        try writer.writeAll(", ");
     }
 
-    fn extractReturns(self: *Self, command: reg.Command) ![]const ReturnValue {
-        var returns = std.ArrayList(ReturnValue).init(self.allocator);
+    try writer.writeAll(
+        \\allocator,);
+        \\}
+        \\
+    );
+}
 
-        if (command.return_type.* == .name) {
-            const return_name = command.return_type.name;
-            if (!mem.eql(u8, return_name, "void") and !mem.eql(u8, return_name, "VkResult")) {
-                try returns.append(.{
-                    .name = "return_value",
-                    .return_value_type = command.return_type.*,
-                    .origin = .inner_return_value,
-                });
+fn derefName(name: []const u8) []const u8 {
+    var it = id_render.SegmentIterator.init(name);
+    return if (mem.eql(u8, it.next().?, "p"))
+        name[1..]
+    else
+        name;
+}
+
+const WrapperKind = enum {
+    wrapper,
+    proxy,
+};
+
+fn renderWrapperName(
+    writer: std.ArrayList(u8).Writer,
+    name: []const u8,
+    dispatch_handle: []const u8,
+    kind: WrapperKind,
+) !void {
+    const trimmed_name = switch (kind) {
+        .wrapper => trimVkNamespace(name),
+        .proxy => blk: {
+            // Strip additional namespaces: queue for VkQueue and cmd for VkCommandBuffer
+            const no_vk = trimVkNamespace(name);
+            const additional_namespace = additional_namespaces.get(dispatch_handle) orelse break :blk no_vk;
+            if (std.mem.startsWith(u8, no_vk, additional_namespace)) {
+                break :blk no_vk[additional_namespace.len..];
             }
+
+            break :blk no_vk;
+        },
+    };
+    try writeIdentifierWithCase(writer, .camel, trimmed_name);
+}
+
+fn renderWrapperParam(writer: anytype, param: reg.Command.Param) !void {
+    try writeIdentifierWithCase(writer, .snake, param.name);
+    try writer.writeAll(": ");
+    try renderTypeInfo(writer, param.param_type);
+    try writer.writeAll(", ");
+}
+
+fn renderWrapperPrototype(
+    self: *Self,
+    writer: anytype,
+    name: []const u8,
+    command: reg.Command,
+    returns: []const ReturnValue,
+    dispatch_handle: []const u8,
+    kind: WrapperKind,
+) !void {
+    try writer.writeAll("pub fn ");
+    try renderWrapperName(writer, name, dispatch_handle, kind);
+    try writer.writeAll("(self: Self, ");
+
+    for (command.params) |param| {
+        const class = try classifyParam(self, param);
+        // Skip the dispatch type for proxying wrappers
+        if (kind == .proxy and class == .dispatch_handle and mem.eql(u8, param.param_type.name, dispatch_handle)) {
+            continue;
         }
 
-        if (command.success_codes.len > 1) {
-            if (command.return_type.* != .name or !mem.eql(u8, command.return_type.name, "VkResult")) {
-                return error.InvalidRegistry;
-            }
+        // This parameter is returned instead.
+        if (class == .out_pointer) {
+            continue;
+        }
 
+        try renderWrapperParam(writer, param);
+    }
+
+    try writer.writeAll(") ");
+
+    const returns_vk_result = command.return_type.* == .name and mem.eql(u8, command.return_type.name, "VkResult");
+    if (returns_vk_result) {
+        try renderErrorSetName(writer, name);
+        try writer.writeByte('!');
+    }
+
+    if (returns.len == 1) {
+        try renderTypeInfo(writer, returns[0].return_value_type);
+    } else if (returns.len > 1) {
+        try renderReturnStructName(writer, name);
+    } else {
+        try writer.writeAll("void");
+    }
+}
+
+fn renderWrapperCall(
+    self: *Self,
+    writer: anytype,
+    name: []const u8,
+    command: reg.Command,
+    returns: []const ReturnValue,
+    return_var_name: ?[]const u8,
+) !void {
+    try writer.writeAll("self.dispatch.");
+    try writeIdentifier(writer, name);
+    try writer.writeAll(".?(");
+
+    for (command.params) |param| {
+        switch (try classifyParam(self, param)) {
+            .out_pointer => {
+                try writer.writeByte('&');
+                try writeIdentifierWithCase(writer, .snake, return_var_name.?);
+                if (returns.len > 1) {
+                    try writer.writeByte('.');
+                    try writeIdentifierWithCase(writer, .snake, derefName(param.name));
+                }
+            },
+            else => {
+                try writeIdentifierWithCase(writer, .snake, param.name);
+            },
+        }
+
+        try writer.writeAll(", ");
+    }
+    try writer.writeAll(")");
+}
+
+fn extractReturns(self: *Self, command: reg.Command) ![]const ReturnValue {
+    var returns = std.ArrayList(ReturnValue).init(self.allocator);
+
+    if (command.return_type.* == .name) {
+        const return_name = command.return_type.name;
+        if (!mem.eql(u8, return_name, "void") and !mem.eql(u8, return_name, "VkResult")) {
             try returns.append(.{
-                .name = "result",
+                .name = "return_value",
                 .return_value_type = command.return_type.*,
                 .origin = .inner_return_value,
             });
-        } else if (command.success_codes.len == 1 and !mem.eql(u8, command.success_codes[0], "VK_SUCCESS")) {
+        }
+    }
+
+    if (command.success_codes.len > 1) {
+        if (command.return_type.* != .name or !mem.eql(u8, command.return_type.name, "VkResult")) {
             return error.InvalidRegistry;
         }
 
-        for (command.params) |param| {
-            if ((try self.classifyParam(param)) == .out_pointer) {
-                try returns.append(.{
-                    .name = derefName(param.name),
-                    .return_value_type = param.param_type.pointer.child.*,
-                    .origin = .parameter,
-                });
-            }
+        try returns.append(.{
+            .name = "result",
+            .return_value_type = command.return_type.*,
+            .origin = .inner_return_value,
+        });
+    } else if (command.success_codes.len == 1 and !mem.eql(u8, command.success_codes[0], "VK_SUCCESS")) {
+        return error.InvalidRegistry;
+    }
+
+    for (command.params) |param| {
+        if ((try classifyParam(self, param)) == .out_pointer) {
+            try returns.append(.{
+                .name = derefName(param.name),
+                .return_value_type = param.param_type.pointer.child.*,
+                .origin = .parameter,
+            });
         }
-
-        return try returns.toOwnedSlice();
     }
 
-    fn renderReturnStructName(writer: std.ArrayList(u8).Writer, command_name: []const u8) !void {
-        try writeIdentifierFmt(writer, "{s}Result", .{trimVkNamespace(command_name)});
+    return try returns.toOwnedSlice();
+}
+
+fn renderReturnStructName(writer: std.ArrayList(u8).Writer, command_name: []const u8) !void {
+    try writeIdentifierFmt(writer, "{s}Result", .{trimVkNamespace(command_name)});
+}
+
+fn renderErrorSetName(writer: anytype, name: []const u8) !void {
+    try writeIdentifierWithCase(writer, .title, trimVkNamespace(name));
+    try writer.writeAll("Error");
+}
+
+fn renderReturnStruct(
+    writer: anytype,
+    command_name: []const u8,
+    returns: []const ReturnValue,
+) !void {
+    try writer.writeAll("pub const ");
+    try renderReturnStructName(writer, command_name);
+    try writer.writeAll(" = struct {\n");
+    for (returns) |ret| {
+        try writeIdentifierWithCase(writer, .snake, ret.name);
+        try writer.writeAll(": ");
+        try renderTypeInfo(writer, ret.return_value_type);
+        try writer.writeAll(", ");
+    }
+    try writer.writeAll("};\n");
+}
+
+fn renderWrapper(self: *Self, writer: anytype, name: []const u8, command: reg.Command) !void {
+    const returns_vk_result = command.return_type.* == .name and mem.eql(u8, command.return_type.name, "VkResult");
+    const returns_void = command.return_type.* == .name and mem.eql(u8, command.return_type.name, "void");
+
+    const returns = try extractReturns(self, command);
+
+    if (returns.len > 1) {
+        try renderReturnStruct(writer, name, returns);
     }
 
-    fn renderErrorSetName(writer: anytype, name: []const u8) !void {
-        try writeIdentifierWithCase(writer, .title, trimVkNamespace(name));
-        try writer.writeAll("Error");
-    }
-
-    fn renderReturnStruct(
-        writer: anytype,
-        command_name: []const u8,
-        returns: []const ReturnValue,
-    ) !void {
+    if (returns_vk_result) {
         try writer.writeAll("pub const ");
-        try renderReturnStructName(writer, command_name);
-        try writer.writeAll(" = struct {\n");
-        for (returns) |ret| {
-            try writeIdentifierWithCase(writer, .snake, ret.name);
-            try writer.writeAll(": ");
-            try renderTypeInfo(writer, ret.return_value_type);
-            try writer.writeAll(", ");
-        }
-        try writer.writeAll("};\n");
+        try renderErrorSetName(writer, name);
+        try writer.writeAll(" = ");
+        try renderErrorSet(writer, command.error_codes);
+        try writer.writeAll(";\n");
     }
 
-    fn renderWrapper(self: *Self, writer: anytype, name: []const u8, command: reg.Command) !void {
-        const returns_vk_result = command.return_type.* == .name and mem.eql(u8, command.return_type.name, "VkResult");
-        const returns_void = command.return_type.* == .name and mem.eql(u8, command.return_type.name, "void");
+    try renderWrapperPrototype(self, writer, name, command, returns, "", .wrapper);
 
-        const returns = try self.extractReturns(command);
-
-        if (returns.len > 1) {
-            try renderReturnStruct(writer, name, returns);
-        }
-
-        if (returns_vk_result) {
-            try writer.writeAll("pub const ");
-            try renderErrorSetName(writer, name);
-            try writer.writeAll(" = ");
-            try renderErrorSet(writer, command.error_codes);
-            try writer.writeAll(";\n");
-        }
-
-        try self.renderWrapperPrototype(writer, name, command, returns, "", .wrapper);
-
-        if (returns.len == 1 and returns[0].origin == .inner_return_value) {
-            try writer.writeAll("{\n\n");
-
-            if (returns_vk_result) {
-                try writer.writeAll("const result = ");
-                try self.renderWrapperCall(writer, name, command, returns, null);
-                try writer.writeAll(";\n");
-
-                try renderErrorSwitch(writer, "result", command);
-                try writer.writeAll("return result;\n");
-            } else {
-                try writer.writeAll("return ");
-                try self.renderWrapperCall(writer, name, command, returns, null);
-                try writer.writeAll(";\n");
-            }
-
-            try writer.writeAll("\n}\n");
-            return;
-        }
-
-        const return_var_name = if (returns.len == 1)
-            try std.fmt.allocPrint(self.allocator, "out_{s}", .{returns[0].name})
-        else
-            "return_values";
-
-        try writer.writeAll("{\n");
-        if (returns.len == 1) {
-            try writer.writeAll("var ");
-            try writeIdentifierWithCase(writer, .snake, return_var_name);
-            try writer.writeAll(": ");
-            try renderTypeInfo(writer, returns[0].return_value_type);
-            try writer.writeAll(" = undefined;\n");
-        } else if (returns.len > 1) {
-            try writer.writeAll("var return_values: ");
-            try renderReturnStructName(writer, name);
-            try writer.writeAll(" = undefined;\n");
-        }
+    if (returns.len == 1 and returns[0].origin == .inner_return_value) {
+        try writer.writeAll("{\n\n");
 
         if (returns_vk_result) {
             try writer.writeAll("const result = ");
-            try self.renderWrapperCall(writer, name, command, returns, return_var_name);
+            try renderWrapperCall(self, writer, name, command, returns, null);
             try writer.writeAll(";\n");
 
             try renderErrorSwitch(writer, "result", command);
-            if (command.success_codes.len > 1) {
-                try writer.writeAll("return_values.result = result;\n");
-            }
+            try writer.writeAll("return result;\n");
         } else {
-            if (!returns_void) {
-                try writer.writeAll("return_values.return_value = ");
-            }
-            try self.renderWrapperCall(writer, name, command, returns, return_var_name);
-            try writer.writeAll(";\n");
-        }
-
-        if (returns.len >= 1) {
             try writer.writeAll("return ");
-            try writeIdentifierWithCase(writer, .snake, return_var_name);
+            try renderWrapperCall(self, writer, name, command, returns, null);
             try writer.writeAll(";\n");
         }
 
+        try writer.writeAll("\n}\n");
+        return;
+    }
+
+    const return_var_name = if (returns.len == 1)
+        try std.fmt.allocPrint(self.allocator, "out_{s}", .{returns[0].name})
+    else
+        "return_values";
+
+    try writer.writeAll("{\n");
+    if (returns.len == 1) {
+        try writer.writeAll("var ");
+        try writeIdentifierWithCase(writer, .snake, return_var_name);
+        try writer.writeAll(": ");
+        try renderTypeInfo(writer, returns[0].return_value_type);
+        try writer.writeAll(" = undefined;\n");
+    } else if (returns.len > 1) {
+        try writer.writeAll("var return_values: ");
+        try renderReturnStructName(writer, name);
+        try writer.writeAll(" = undefined;\n");
+    }
+
+    if (returns_vk_result) {
+        try writer.writeAll("const result = ");
+        try renderWrapperCall(self, writer, name, command, returns, return_var_name);
+        try writer.writeAll(";\n");
+
+        try renderErrorSwitch(writer, "result", command);
+        if (command.success_codes.len > 1) {
+            try writer.writeAll("return_values.result = result;\n");
+        }
+    } else {
+        if (!returns_void) {
+            try writer.writeAll("return_values.return_value = ");
+        }
+        try renderWrapperCall(self, writer, name, command, returns, return_var_name);
+        try writer.writeAll(";\n");
+    }
+
+    if (returns.len >= 1) {
+        try writer.writeAll("return ");
+        try writeIdentifierWithCase(writer, .snake, return_var_name);
+        try writer.writeAll(";\n");
+    }
+
+    try writer.writeAll("}\n");
+}
+
+fn renderAllocWrapperPrototype(
+    self: *Self,
+    writer: anytype,
+    name: []const u8,
+    params: []const reg.Command.Param,
+    returns_vk_result: bool,
+    data_type: reg.TypeInfo,
+    dispatch_handle: []const u8,
+    kind: WrapperKind,
+) !void {
+    try writer.writeAll("pub fn ");
+    try renderWrapperName(writer, name, "", .wrapper);
+    try writer.writeAll("(self: Self, ");
+    for (params) |param| {
+        const class = try classifyParam(self, param);
+        // Skip the dispatch type for proxying wrappers
+        if (kind == .proxy and class == .dispatch_handle and mem.eql(u8, param.param_type.name, dispatch_handle)) {
+            continue;
+        }
+        try renderWrapperParam(writer, param);
+    }
+    try writer.writeAll("allocator: Allocator,) ");
+
+    if (returns_vk_result) {
+        try renderErrorSetName(writer, name);
+    } else {
+        try writer.writeAll("Allocator.Error");
+    }
+
+    try writer.writeAll("![]");
+    try renderTypeInfo(writer, data_type);
+}
+
+fn renderWrapperAlloc(
+    self: *Self,
+    writer: anytype,
+    wrapped_name: []const u8,
+    command: reg.Command,
+) !void {
+    const returns_vk_result = command.return_type.* == .name and mem.eql(u8, command.return_type.name, "VkResult");
+
+    const name = try makeAllocWrapperName(self, wrapped_name);
+    defer self.allocator.free(name);
+
+    if (command.params.len < 2) {
+        return error.InvalidRegistry;
+    }
+    const params = command.params[0 .. command.params.len - 2];
+    const data_type = try getEnumerateFunctionDataType(command);
+
+    if (returns_vk_result) {
+        try writer.writeAll("pub const ");
+        try renderErrorSetName(writer, name);
+        try writer.writeAll(" =\n    ");
+        try renderErrorSetName(writer, wrapped_name);
+        try writer.writeAll(" || Allocator.Error;\n");
+    }
+
+    try renderAllocWrapperPrototype(self, writer, name, params, returns_vk_result, data_type, "", .wrapper);
+    try writer.writeAll(
+        \\{
+        \\    var count: u32 = undefined;
+    );
+
+    if (returns_vk_result) {
+        try writer.writeAll("var data: []");
+        try renderTypeInfo(writer, data_type);
+        try writer.writeAll(
+            \\ = &.{};
+            \\errdefer allocator.free(data);
+            \\var result = Result.incomplete;
+            \\while (result == .incomplete) {
+            \\    _ = try
+        );
+    }
+
+    try writer.writeAll(" self.");
+    try renderWrapperName(writer, wrapped_name, "", .wrapper);
+    try writer.writeAll("(\n");
+    for (params) |param| {
+        try writeIdentifierWithCase(writer, .snake, param.name);
+        try writer.writeAll(", ");
+    }
+    try writer.writeAll("&count, null);\n");
+
+    if (returns_vk_result) {
+        try writer.writeAll(
+            \\data = try allocator.realloc(data, count);
+            \\result = try
+        );
+    } else {
+        try writer.writeAll("const data = try allocator.alloc(");
+        try renderTypeInfo(writer, data_type);
+        try writer.writeAll(
+            \\, count);
+            \\errdefer allocator.free(data);
+        );
+    }
+
+    try writer.writeAll(" self.");
+    try renderWrapperName(writer, wrapped_name, "", .wrapper);
+    try writer.writeAll("(\n");
+    for (params) |param| {
+        try writeIdentifierWithCase(writer, .snake, param.name);
+        try writer.writeAll(", ");
+    }
+    try writer.writeAll("&count, data.ptr);\n");
+
+    if (returns_vk_result) {
         try writer.writeAll("}\n");
     }
 
-    fn renderAllocWrapperPrototype(
-        self: *Self,
-        writer: anytype,
-        name: []const u8,
-        params: []const reg.Command.Param,
-        returns_vk_result: bool,
-        data_type: reg.TypeInfo,
-        dispatch_handle: []const u8,
-        kind: WrapperKind,
-    ) !void {
-        try writer.writeAll("pub fn ");
-        try renderWrapperName(writer, name, "", .wrapper);
-        try writer.writeAll("(self: Self, ");
-        for (params) |param| {
-            const class = try self.classifyParam(param);
-            // Skip the dispatch type for proxying wrappers
-            if (kind == .proxy and class == .dispatch_handle and mem.eql(u8, param.param_type.name, dispatch_handle)) {
-                continue;
-            }
-            try renderWrapperParam(writer, param);
-        }
-        try writer.writeAll("allocator: Allocator,) ");
+    try writer.writeAll(
+        \\    return if (count == data.len) data else allocator.realloc(data, count);
+        \\}
+    );
+}
 
-        if (returns_vk_result) {
-            try renderErrorSetName(writer, name);
-        } else {
-            try writer.writeAll("Allocator.Error");
-        }
+fn renderErrorSwitch(writer: anytype, result_var: []const u8, command: reg.Command) !void {
+    try writer.writeAll("switch (");
+    try writeIdentifier(writer, result_var);
+    try writer.writeAll(") {\n");
 
-        try writer.writeAll("![]");
-        try renderTypeInfo(writer, data_type);
+    for (command.success_codes) |success| {
+        try writer.writeAll("Result.");
+        try renderEnumFieldName(writer, "VkResult", success);
+        try writer.writeAll(" => {},");
     }
 
-    fn renderWrapperAlloc(
-        self: *Self,
-        writer: anytype,
-        wrapped_name: []const u8,
-        command: reg.Command,
-    ) !void {
-        const returns_vk_result = command.return_type.* == .name and mem.eql(u8, command.return_type.name, "VkResult");
-
-        const name = try self.makeAllocWrapperName(wrapped_name);
-        defer self.allocator.free(name);
-
-        if (command.params.len < 2) {
-            return error.InvalidRegistry;
-        }
-        const params = command.params[0 .. command.params.len - 2];
-        const data_type = try getEnumerateFunctionDataType(command);
-
-        if (returns_vk_result) {
-            try writer.writeAll("pub const ");
-            try renderErrorSetName(writer, name);
-            try writer.writeAll(" =\n    ");
-            try renderErrorSetName(writer, wrapped_name);
-            try writer.writeAll(" || Allocator.Error;\n");
-        }
-
-        try self.renderAllocWrapperPrototype(writer, name, params, returns_vk_result, data_type, "", .wrapper);
-        try writer.writeAll(
-            \\{
-            \\    var count: u32 = undefined;
-        );
-
-        if (returns_vk_result) {
-            try writer.writeAll("var data: []");
-            try renderTypeInfo(writer, data_type);
-            try writer.writeAll(
-                \\ = &.{};
-                \\errdefer allocator.free(data);
-                \\var result = Result.incomplete;
-                \\while (result == .incomplete) {
-                \\    _ = try
-            );
-        }
-
-        try writer.writeAll(" self.");
-        try renderWrapperName(writer, wrapped_name, "", .wrapper);
-        try writer.writeAll("(\n");
-        for (params) |param| {
-            try writeIdentifierWithCase(writer, .snake, param.name);
-            try writer.writeAll(", ");
-        }
-        try writer.writeAll("&count, null);\n");
-
-        if (returns_vk_result) {
-            try writer.writeAll(
-                \\data = try allocator.realloc(data, count);
-                \\result = try
-            );
-        } else {
-            try writer.writeAll("const data = try allocator.alloc(");
-            try renderTypeInfo(writer, data_type);
-            try writer.writeAll(
-                \\, count);
-                \\errdefer allocator.free(data);
-            );
-        }
-
-        try writer.writeAll(" self.");
-        try renderWrapperName(writer, wrapped_name, "", .wrapper);
-        try writer.writeAll("(\n");
-        for (params) |param| {
-            try writeIdentifierWithCase(writer, .snake, param.name);
-            try writer.writeAll(", ");
-        }
-        try writer.writeAll("&count, data.ptr);\n");
-
-        if (returns_vk_result) {
-            try writer.writeAll("}\n");
-        }
-
-        try writer.writeAll(
-            \\    return if (count == data.len) data else allocator.realloc(data, count);
-            \\}
-        );
+    for (command.error_codes) |err| {
+        try writer.writeAll("Result.");
+        try renderEnumFieldName(writer, "VkResult", err);
+        try writer.writeAll(" => return error.");
+        try renderResultAsErrorName(writer, err);
+        try writer.writeAll(", ");
     }
 
-    fn renderErrorSwitch(writer: anytype, result_var: []const u8, command: reg.Command) !void {
-        try writer.writeAll("switch (");
-        try writeIdentifier(writer, result_var);
-        try writer.writeAll(") {\n");
+    try writer.writeAll("else => return error.Unknown,}\n");
+}
 
-        for (command.success_codes) |success| {
-            try writer.writeAll("Result.");
-            try renderEnumFieldName(writer, "VkResult", success);
-            try writer.writeAll(" => {},");
+fn renderErrorSet(writer: anytype, errors: []const []const u8) !void {
+    try writer.writeAll("error{");
+    for (errors) |name| {
+        if (std.mem.eql(u8, name, "VK_ERROR_UNKNOWN")) {
+            continue;
         }
-
-        for (command.error_codes) |err| {
-            try writer.writeAll("Result.");
-            try renderEnumFieldName(writer, "VkResult", err);
-            try writer.writeAll(" => return error.");
-            try renderResultAsErrorName(writer, err);
-            try writer.writeAll(", ");
-        }
-
-        try writer.writeAll("else => return error.Unknown,}\n");
+        try renderResultAsErrorName(writer, name);
+        try writer.writeAll(", ");
     }
+    try writer.writeAll("Unknown, }");
+}
 
-    fn renderErrorSet(writer: anytype, errors: []const []const u8) !void {
-        try writer.writeAll("error{");
-        for (errors) |name| {
-            if (std.mem.eql(u8, name, "VK_ERROR_UNKNOWN")) {
-                continue;
-            }
-            try renderResultAsErrorName(writer, name);
-            try writer.writeAll(", ");
-        }
-        try writer.writeAll("Unknown, }");
+fn renderResultAsErrorName(writer: anytype, name: []const u8) !void {
+    const error_prefix = "VK_ERROR_";
+    if (mem.startsWith(u8, name, error_prefix)) {
+        try writeIdentifierWithCase(writer, .title, name[error_prefix.len..]);
+    } else {
+        // Apparently some commands (VkAcquireProfilingLockInfoKHR) return
+        // success codes as error...
+        try writeIdentifierWithCase(writer, .title, trimVkNamespace(name));
     }
-
-    fn renderResultAsErrorName(writer: anytype, name: []const u8) !void {
-        const error_prefix = "VK_ERROR_";
-        if (mem.startsWith(u8, name, error_prefix)) {
-            try writeIdentifierWithCase(writer, .title, name[error_prefix.len..]);
-        } else {
-            // Apparently some commands (VkAcquireProfilingLockInfoKHR) return
-            // success codes as error...
-            try writeIdentifierWithCase(writer, .title, trimVkNamespace(name));
-        }
-    }
-};
+}
 
 pub fn render(
     writer: anytype,
@@ -2144,7 +2042,28 @@ pub fn render(
     registry: *const reg.Registry,
     have_video: bool,
 ) !void {
-    var renderer = try Renderer.init(allocator, registry, have_video);
-    defer renderer.deinit();
-    try renderer.render(writer);
+    var self = try Self.init(allocator, registry, have_video);
+    defer self.deinit();
+
+    try writer.writeAll(preamble);
+
+    try writer.print("pub const have_vulkan_video = {};\n", .{self.have_video});
+
+    for (self.registry.api_constants) |api_constant| {
+        try renderApiConstant(writer, api_constant);
+    }
+
+    for (self.decls_by_name.keys(), self.decls_by_name.values()) |name, decl_type| {
+        try renderDecl(&self, writer, .{
+            .name = name,
+            .decl_type = decl_type,
+        });
+    }
+
+    try renderCommandPtrs(&self, writer);
+    try renderFeatureInfo(&self, writer);
+    try renderExtensionInfo(&self, writer);
+    try renderDispatchTables(&self, writer);
+    try renderWrappers(&self, writer);
+    try renderProxies(&self, writer);
 }
