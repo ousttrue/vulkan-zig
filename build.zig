@@ -37,8 +37,11 @@ pub fn build(b: *std.Build) void {
         });
 
         // Also install vk.zig, if passed.
-
-        const vk_zig_install_step = b.addInstallFile(vk_zig, "src/vk.zig");
+        const vk_zig_install_step = b.addInstallDirectory(.{
+            .source_dir = vk_zig.dirname(),
+            .install_dir = .prefix,
+            .install_subdir = "src",
+        });
         b.getInstallStep().dependOn(&vk_zig_install_step.step);
 
         // And run tests on this vk.zig too.

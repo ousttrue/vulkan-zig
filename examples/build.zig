@@ -9,6 +9,8 @@ pub fn build(b: *std.Build) void {
     const use_zig_shaders = b.option(bool, "zig-shader", "Use Zig shaders instead of GLSL") orelse false;
 
     const registry = b.dependency("vulkan_headers", .{}).path("registry/vk.xml");
+    const registry_install = b.addInstallFile(registry, "vk.xml");
+    b.getInstallStep().dependOn(&registry_install.step);
 
     const triangle_exe = b.addExecutable(.{
         .name = "triangle",
