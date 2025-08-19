@@ -7,8 +7,11 @@ A Vulkan binding generator for Zig.
 - separate multiple zig sources.
 
 ```
-vk/
-    vk.zig
+> zig-out/bin/vulkan-zig-generator.exe
+Usage: {s} [options] <spec xml path> <output zig module dir>
+
+{module_name}/
+    {module_name}.zig
     constant.zig
     decl.zig
     dispatch.zig
