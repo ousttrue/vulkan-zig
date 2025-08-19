@@ -12,7 +12,6 @@ Usage: {s} [options] <spec xml path> <output zig module dir>
 
 {module_name}/
     {module_name}.zig
-    constant.zig
     decl.zig
     dispatch.zig
     proxy.zig

@@ -693,10 +693,7 @@ fn renderArray(writer: anytype, import_decl: bool, array: reg.Array) !void {
     try writer.writeByte('[');
     switch (array.size) {
         .int => |size| try writer.print("{}", .{size}),
-        .alias => |alias| {
-            try writer.writeAll("constant.");
-            try renderName(writer, import_decl, alias);
-        },
+        .alias => |alias| try renderName(writer, import_decl, alias),
     }
     try writer.writeByte(']');
     try renderTypeInfo(writer, import_decl, array.child.*);
@@ -2014,6 +2011,7 @@ fn renderResultAsErrorName(writer: anytype, name: []const u8) !void {
 
 fn renderDecls(self: *Self, writer: anytype) !void {
     try writer.writeAll(preamble);
+    try renderConstants(self, writer);
     for (self.decls_by_name.keys(), self.decls_by_name.values()) |name, decl_type| {
         try renderDecl(self, writer, .{
             .name = name,
@@ -2088,7 +2086,6 @@ pub fn render(
         map,
         try std.fmt.allocPrint(local_allocator, "{s}.zig", .{module_name}),
     );
-    try putWriter(local_allocator, &renderConstants, &.{}, &self, map, "constant.zig");
     try putWriter(local_allocator, &renderDecls, &.{}, &self, map, "decl.zig");
     try putWriter(local_allocator, &renderDispatchTables, &.{"decl"}, &self, map, "dispatch.zig");
     try putWriter(local_allocator, &renderWrappers, &.{ "decl", "dispatch" }, &self, map, "wrapper.zig");

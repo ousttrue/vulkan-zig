@@ -183,7 +183,7 @@ fn uploadVertices(gc: *const GraphicsContext, pool: vk.CommandPool, buffer: vk.B
     try gc.dev.bindBufferMemory(staging_buffer, staging_memory, 0);
 
     {
-        const data = try gc.dev.mapMemory(staging_memory, 0, vulkan.constant.WHOLE_SIZE, .{});
+        const data = try gc.dev.mapMemory(staging_memory, 0, vk.WHOLE_SIZE, .{});
         defer gc.dev.unmapMemory(staging_memory);
 
         const gpu_vertices: [*]Vertex = @ptrCast(@alignCast(data));

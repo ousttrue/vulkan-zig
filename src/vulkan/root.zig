@@ -1,6 +1,3 @@
-pub const constant = @import("constant.zig");
-pub const TRUE = constant.TRUE;
-pub const FALSE = constant.FALSE;
 pub const decl = @import("decl.zig");
 
 pub const wrapper = @import("wrapper.zig");
