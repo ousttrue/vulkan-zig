@@ -124,116 +124,112 @@ pub const SegmentIterator = struct {
     }
 };
 
-pub const IdRenderer = struct {
-    tags: []const []const u8,
-    text_cache: std.ArrayList(u8),
+var _tags: []const []const u8 = undefined;
+var _text_cache: std.ArrayList(u8) = undefined;
 
-    pub fn init(allocator: Allocator, tags: []const []const u8) IdRenderer {
-        return .{
-            .tags = tags,
-            .text_cache = std.ArrayList(u8).init(allocator),
-        };
-    }
+pub fn init(allocator: Allocator, tags: []const []const u8) void {
+    _tags = tags;
+    _text_cache = std.ArrayList(u8).init(allocator);
+}
 
-    pub fn deinit(self: IdRenderer) void {
-        self.text_cache.deinit();
-    }
+pub fn deinit() void {
+    _text_cache.deinit();
+}
 
-    fn renderSnake(self: *IdRenderer, screaming: bool, id: []const u8, tag: ?[]const u8) !void {
-        var it = SegmentIterator.init(id);
-        var first = true;
+fn renderSnake(screaming: bool, id: []const u8, tag: ?[]const u8) !void {
+    var it = SegmentIterator.init(id);
+    var first = true;
 
-        while (it.next()) |segment| {
-            if (first) {
-                first = false;
-            } else {
-                try self.text_cache.append('_');
-            }
-
-            for (segment) |c| {
-                try self.text_cache.append(if (screaming) std.ascii.toUpper(c) else std.ascii.toLower(c));
-            }
+    while (it.next()) |segment| {
+        if (first) {
+            first = false;
+        } else {
+            try _text_cache.append('_');
         }
 
-        if (tag) |name| {
-            try self.text_cache.append('_');
-
-            for (name) |c| {
-                try self.text_cache.append(if (screaming) std.ascii.toUpper(c) else std.ascii.toLower(c));
-            }
+        for (segment) |c| {
+            try _text_cache.append(if (screaming) std.ascii.toUpper(c) else std.ascii.toLower(c));
         }
     }
 
-    fn renderCamel(self: *IdRenderer, title: bool, id: []const u8, tag: ?[]const u8) !void {
-        var it = SegmentIterator.init(id);
-        var lower_first = !title;
+    if (tag) |name| {
+        try _text_cache.append('_');
 
-        while (it.next()) |segment| {
-            var i: usize = 0;
-            while (i < segment.len and std.ascii.isDigit(segment[i])) {
-                try self.text_cache.append(segment[i]);
-                i += 1;
-            }
+        for (name) |c| {
+            try _text_cache.append(if (screaming) std.ascii.toUpper(c) else std.ascii.toLower(c));
+        }
+    }
+}
 
-            if (i == segment.len) {
-                continue;
-            }
+fn renderCamel(title: bool, id: []const u8, tag: ?[]const u8) !void {
+    var it = SegmentIterator.init(id);
+    var lower_first = !title;
 
-            if (i == 0 and lower_first) {
-                try self.text_cache.append(std.ascii.toLower(segment[i]));
-            } else {
-                try self.text_cache.append(std.ascii.toUpper(segment[i]));
-            }
-            lower_first = false;
-
-            for (segment[i + 1 ..]) |c| {
-                try self.text_cache.append(std.ascii.toLower(c));
-            }
+    while (it.next()) |segment| {
+        var i: usize = 0;
+        while (i < segment.len and std.ascii.isDigit(segment[i])) {
+            try _text_cache.append(segment[i]);
+            i += 1;
         }
 
-        if (tag) |name| {
-            try self.text_cache.appendSlice(name);
+        if (i == segment.len) {
+            continue;
+        }
+
+        if (i == 0 and lower_first) {
+            try _text_cache.append(std.ascii.toLower(segment[i]));
+        } else {
+            try _text_cache.append(std.ascii.toUpper(segment[i]));
+        }
+        lower_first = false;
+
+        for (segment[i + 1 ..]) |c| {
+            try _text_cache.append(std.ascii.toLower(c));
         }
     }
 
-    pub fn renderFmt(self: *IdRenderer, out: anytype, comptime fmt: []const u8, args: anytype) !void {
-        self.text_cache.items.len = 0;
-        try std.fmt.format(self.text_cache.writer(), fmt, args);
-        try writeIdentifier(out, self.text_cache.items);
+    if (tag) |name| {
+        try _text_cache.appendSlice(name);
+    }
+}
+
+pub fn renderFmt(out: anytype, comptime fmt: []const u8, args: anytype) !void {
+    _text_cache.items.len = 0;
+    try std.fmt.format(_text_cache.writer(), fmt, args);
+    try writeIdentifier(out, _text_cache.items);
+}
+
+pub fn renderWithCase(out: anytype, case_style: CaseStyle, id: []const u8) !void {
+    const tag = getAuthorTag(id);
+    // The trailing underscore doesn't need to be removed here as its removed by the SegmentIterator.
+    const adjusted_id = if (tag) |name| id[0 .. id.len - name.len] else id;
+
+    _text_cache.items.len = 0;
+
+    switch (case_style) {
+        .snake => try renderSnake(false, adjusted_id, tag),
+        .screaming_snake => try renderSnake(true, adjusted_id, tag),
+        .title => try renderCamel(true, adjusted_id, tag),
+        .camel => try renderCamel(false, adjusted_id, tag),
     }
 
-    pub fn renderWithCase(self: *IdRenderer, out: anytype, case_style: CaseStyle, id: []const u8) !void {
-        const tag = self.getAuthorTag(id);
-        // The trailing underscore doesn't need to be removed here as its removed by the SegmentIterator.
-        const adjusted_id = if (tag) |name| id[0 .. id.len - name.len] else id;
+    try writeIdentifier(out, _text_cache.items);
+}
 
-        self.text_cache.items.len = 0;
-
-        switch (case_style) {
-            .snake => try self.renderSnake(false, adjusted_id, tag),
-            .screaming_snake => try self.renderSnake(true, adjusted_id, tag),
-            .title => try self.renderCamel(true, adjusted_id, tag),
-            .camel => try self.renderCamel(false, adjusted_id, tag),
+pub fn getAuthorTag(id: []const u8) ?[]const u8 {
+    for (_tags) |tag| {
+        if (mem.endsWith(u8, id, tag)) {
+            return tag;
         }
-
-        try writeIdentifier(out, self.text_cache.items);
     }
 
-    pub fn getAuthorTag(self: IdRenderer, id: []const u8) ?[]const u8 {
-        for (self.tags) |tag| {
-            if (mem.endsWith(u8, id, tag)) {
-                return tag;
-            }
-        }
+    return null;
+}
 
-        return null;
+pub fn stripAuthorTag(id: []const u8) []const u8 {
+    if (getAuthorTag(id)) |tag| {
+        return mem.trimRight(u8, id[0 .. id.len - tag.len], "_");
     }
 
-    pub fn stripAuthorTag(self: IdRenderer, id: []const u8) []const u8 {
-        if (self.getAuthorTag(id)) |tag| {
-            return mem.trimRight(u8, id[0 .. id.len - tag.len], "_");
-        }
-
-        return id;
-    }
-};
+    return id;
+}

@@ -3,7 +3,7 @@ const reg = @import("registry.zig");
 const xml = @import("../xml.zig");
 const renderRegistry = @import("render.zig").render;
 const parseXml = @import("parse.zig").parseXml;
-const IdRenderer = @import("../id_render.zig").IdRenderer;
+const id_render = @import("../id_render.zig");
 const mem = std.mem;
 const Allocator = mem.Allocator;
 const FeatureLevel = reg.FeatureLevel;
@@ -116,7 +116,6 @@ const EnumFieldMerger = struct {
 pub const Generator = struct {
     arena: std.heap.ArenaAllocator,
     registry: reg.Registry,
-    id_renderer: IdRenderer,
     have_video: bool,
 
     fn init(allocator: Allocator, spec: *xml.Element, maybe_video_spec: ?*xml.Element, api: reg.Api) !Generator {
@@ -124,11 +123,11 @@ pub const Generator = struct {
 
         const tags = try allocator.alloc([]const u8, result.registry.tags.len);
         for (tags, result.registry.tags) |*tag, registry_tag| tag.* = registry_tag.name;
+        id_render.init(allocator, tags);
 
         return Generator{
             .arena = result.arena,
             .registry = result.registry,
-            .id_renderer = IdRenderer.init(allocator, tags),
             .have_video = maybe_video_spec != null,
         };
     }
@@ -137,8 +136,8 @@ pub const Generator = struct {
         self.arena.deinit();
     }
 
-    fn stripFlagBits(self: Generator, name: []const u8) []const u8 {
-        const tagless = self.id_renderer.stripAuthorTag(name);
+    fn stripFlagBits(name: []const u8) []const u8 {
+        const tagless = id_render.stripAuthorTag(name);
         return tagless[0 .. tagless.len - "FlagBits".len];
     }
 
@@ -187,7 +186,7 @@ pub const Generator = struct {
     }
 
     fn render(self: *Generator, writer: anytype) !void {
-        try renderRegistry(writer, self.arena.allocator(), &self.registry, &self.id_renderer, self.have_video);
+        try renderRegistry(writer, self.arena.allocator(), &self.registry, self.have_video);
     }
 };
 

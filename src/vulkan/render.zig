@@ -5,7 +5,6 @@ const cparse = @import("c_parse.zig");
 const mem = std.mem;
 const Allocator = mem.Allocator;
 const CaseStyle = id_render.CaseStyle;
-const IdRenderer = id_render.IdRenderer;
 
 const preamble =
     \\// This file is generated from the Khronos Vulkan XML API registry by vulkan-zig.
@@ -377,7 +376,6 @@ fn Renderer(comptime WriterType: type) type {
         writer: WriterType,
         allocator: Allocator,
         registry: *const reg.Registry,
-        id_renderer: *IdRenderer,
         decls_by_name: std.StringArrayHashMap(reg.DeclarationType),
         structure_types: std.StringHashMap(void),
         have_video: bool,
@@ -386,7 +384,6 @@ fn Renderer(comptime WriterType: type) type {
             writer: WriterType,
             allocator: Allocator,
             registry: *const reg.Registry,
-            id_renderer: *IdRenderer,
             have_video: bool,
         ) !Self {
             var decls_by_name = std.StringArrayHashMap(reg.DeclarationType).init(allocator);
@@ -429,7 +426,6 @@ fn Renderer(comptime WriterType: type) type {
                 .writer = writer,
                 .allocator = allocator,
                 .registry = registry,
-                .id_renderer = id_renderer,
                 .decls_by_name = decls_by_name,
                 .structure_types = structure_types,
                 .have_video = have_video,
@@ -445,15 +441,15 @@ fn Renderer(comptime WriterType: type) type {
         }
 
         fn writeIdentifierWithCase(self: *Self, case: CaseStyle, id: []const u8) !void {
-            try self.id_renderer.renderWithCase(self.writer, case, id);
+            try id_render.renderWithCase(self.writer, case, id);
         }
 
         fn writeIdentifierFmt(self: *Self, comptime fmt: []const u8, args: anytype) !void {
-            try self.id_renderer.renderFmt(self.writer, fmt, args);
+            try id_render.renderFmt(self.writer, fmt, args);
         }
 
-        fn extractEnumFieldName(self: Self, enum_name: []const u8, field_name: []const u8) ![]const u8 {
-            const adjusted_enum_name = self.id_renderer.stripAuthorTag(enum_name);
+        fn extractEnumFieldName(enum_name: []const u8, field_name: []const u8) ![]const u8 {
+            const adjusted_enum_name = id_render.stripAuthorTag(enum_name);
 
             var enum_it = id_render.SegmentIterator.init(adjusted_enum_name);
             var field_it = id_render.SegmentIterator.init(field_name);
@@ -491,8 +487,8 @@ fn Renderer(comptime WriterType: type) type {
             }
         }
 
-        fn extractBitflagName(self: Self, name: []const u8) !?BitflagName {
-            const tag = self.id_renderer.getAuthorTag(name);
+        fn extractBitflagName(name: []const u8) !?BitflagName {
+            const tag = id_render.getAuthorTag(name);
             const tagless_name = if (tag) |tag_name| name[0 .. name.len - tag_name.len] else name;
 
             // Strip out the "version" number of a bitflag, like VkAccessFlagBits2KHR.
@@ -515,8 +511,8 @@ fn Renderer(comptime WriterType: type) type {
             };
         }
 
-        fn isFlags(self: Self, name: []const u8) bool {
-            const tag = self.id_renderer.getAuthorTag(name);
+        fn isFlags(name: []const u8) bool {
+            const tag = id_render.getAuthorTag(name);
             const tagless_name = if (tag) |tag_name| name[0 .. name.len - tag_name.len] else name;
             const base_name = std.mem.trimRight(u8, tagless_name, "0123456789");
             return mem.endsWith(u8, base_name, "Flags");
@@ -601,7 +597,7 @@ fn Renderer(comptime WriterType: type) type {
                         return .dispatch_handle;
                     }
 
-                    if ((try self.extractBitflagName(name)) != null or self.isFlags(name)) {
+                    if ((try extractBitflagName(name)) != null or isFlags(name)) {
                         return .bitflags;
                     }
                 },
@@ -753,7 +749,7 @@ fn Renderer(comptime WriterType: type) type {
             if (builtin_types.get(name)) |zig_name| {
                 try self.writer.writeAll(zig_name);
                 return;
-            } else if (try self.extractBitflagName(name)) |bitflag_name| {
+            } else if (try extractBitflagName(name)) |bitflag_name| {
                 try self.writeIdentifierFmt("{s}Flags{s}{s}", .{
                     trimVkNamespace(bitflag_name.base_name),
                     @as([]const u8, if (bitflag_name.revision) |revision| revision else ""),
@@ -793,14 +789,14 @@ fn Renderer(comptime WriterType: type) type {
 
                 blk: {
                     if (param.param_type == .name) {
-                        if (try self.extractBitflagName(param.param_type.name)) |bitflag_name| {
+                        if (try extractBitflagName(param.param_type.name)) |bitflag_name| {
                             try self.writeIdentifierFmt("{s}Flags{s}{s}", .{
                                 trimVkNamespace(bitflag_name.base_name),
                                 @as([]const u8, if (bitflag_name.revision) |revision| revision else ""),
                                 @as([]const u8, if (bitflag_name.tag) |tag| tag else ""),
                             });
                             break :blk;
-                        } else if (self.isFlags(param.param_type.name)) {
+                        } else if (isFlags(param.param_type.name)) {
                             try self.renderTypeInfo(param.param_type);
                             break :blk;
                         }
@@ -865,8 +861,8 @@ fn Renderer(comptime WriterType: type) type {
         }
 
         fn renderSpecialContainer(self: *Self, name: []const u8) !bool {
-            const maybe_author = self.id_renderer.getAuthorTag(name);
-            const basename = self.id_renderer.stripAuthorTag(name);
+            const maybe_author = id_render.getAuthorTag(name);
+            const basename = id_render.stripAuthorTag(name);
             if (std.mem.eql(u8, basename, "VkAccelerationStructureInstance")) {
                 try self.writer.print(
                     \\extern struct {{
@@ -1149,7 +1145,7 @@ fn Renderer(comptime WriterType: type) type {
         }
 
         fn renderEnumFieldName(self: *Self, name: []const u8, field_name: []const u8) !void {
-            try self.writeIdentifierWithCase(.snake, try self.extractEnumFieldName(name, field_name));
+            try self.writeIdentifierWithCase(.snake, try extractEnumFieldName(name, field_name));
         }
 
         fn renderEnumeration(self: *Self, name: []const u8, enumeration: reg.Enum) !void {
@@ -1207,7 +1203,7 @@ fn Renderer(comptime WriterType: type) type {
             const flags_type = try bitmaskFlagsType(bits.bitwidth);
             try self.writer.print(" = packed struct({s}) {{", .{flags_type});
 
-            const bitflag_name = (try self.extractBitflagName(name)) orelse return error.InvalidRegistry;
+            const bitflag_name = (try extractBitflagName(name)) orelse return error.InvalidRegistry;
 
             if (bits.fields.len == 0) {
                 try self.writer.print("_reserved_bits: {s} = 0,", .{flags_type});
@@ -1281,7 +1277,7 @@ fn Renderer(comptime WriterType: type) type {
         fn renderAlias(self: *Self, name: []const u8, alias: reg.Alias) !void {
             if (alias.target == .other_command) {
                 return;
-            } else if ((try self.extractBitflagName(name)) != null) {
+            } else if ((try extractBitflagName(name)) != null) {
                 // Don't make aliases of the bitflag names, as those are replaced by just the flags type
                 return;
             }
@@ -1637,7 +1633,7 @@ fn Renderer(comptime WriterType: type) type {
 
         // vkFooKHR => vkFooAllocKHR
         fn makeAllocWrapperName(self: *Self, wrapped_name: []const u8) ![]const u8 {
-            const tag = self.id_renderer.getAuthorTag(wrapped_name) orelse "";
+            const tag = id_render.getAuthorTag(wrapped_name) orelse "";
             const base_len = wrapped_name.len - tag.len;
             return std.mem.concat(self.allocator, u8, &.{ wrapped_name[0..base_len], "Alloc", tag });
         }
@@ -2121,10 +2117,9 @@ pub fn render(
     writer: anytype,
     allocator: Allocator,
     registry: *const reg.Registry,
-    id_renderer: *IdRenderer,
     have_video: bool,
 ) !void {
-    var renderer = try Renderer(@TypeOf(writer)).init(writer, allocator, registry, id_renderer, have_video);
+    var renderer = try Renderer(@TypeOf(writer)).init(writer, allocator, registry, have_video);
     defer renderer.deinit();
     try renderer.render();
 }
