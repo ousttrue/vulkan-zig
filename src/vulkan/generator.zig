@@ -185,8 +185,8 @@ pub const Generator = struct {
         self.registry.decls.len = i;
     }
 
-    fn render(self: *Generator, writer: anytype) !void {
-        try renderRegistry(writer, self.arena.allocator(), &self.registry, self.have_video);
+    fn render(self: *Generator) !std.BufMap {
+        return try renderRegistry(self.arena.allocator(), &self.registry, self.have_video);
     }
 };
 
@@ -203,8 +203,7 @@ pub fn generate(
     api: Api,
     spec_xml: []const u8,
     maybe_video_spec_xml: ?[]const u8,
-    writer: anytype,
-) !void {
+) !std.BufMap {
     const spec = xml.parse(allocator, spec_xml) catch |err| switch (err) {
         error.InvalidDocument,
         error.UnexpectedEof,
@@ -259,7 +258,7 @@ pub fn generate(
 
     try gen.mergeEnumFields();
     try gen.fixupBitFlags();
-    gen.render(writer) catch |err| switch (err) {
+    return gen.render() catch |err| switch (err) {
         error.InvalidApiConstant,
         error.InvalidConstantExpr,
         error.InvalidRegistry,

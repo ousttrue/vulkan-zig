@@ -2037,13 +2037,15 @@ fn renderResultAsErrorName(writer: anytype, name: []const u8) !void {
 }
 
 pub fn render(
-    writer: anytype,
     allocator: Allocator,
     registry: *const reg.Registry,
     have_video: bool,
-) !void {
+) !std.BufMap {
     var self = try Self.init(allocator, registry, have_video);
     defer self.deinit();
+
+    var out_buffer = std.ArrayList(u8).init(allocator);
+    const writer = out_buffer.writer();
 
     try writer.writeAll(preamble);
 
@@ -2066,4 +2068,8 @@ pub fn render(
     try renderDispatchTables(&self, writer);
     try renderWrappers(&self, writer);
     try renderProxies(&self, writer);
+
+    var map = std.BufMap.init(allocator);
+    map.put("root.zig", out_buffer.items) catch @panic("oom");
+    return map;
 }

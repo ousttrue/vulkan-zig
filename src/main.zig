@@ -108,8 +108,12 @@ pub fn main() !void {
     else
         null;
 
-    var out_buffer = std.ArrayList(u8).init(allocator);
-    generator.generate(allocator, api, xml_src, maybe_video_xml_src, out_buffer.writer()) catch |err| switch (err) {
+    const map = generator.generate(
+        allocator,
+        api,
+        xml_src,
+        maybe_video_xml_src,
+    ) catch |err| switch (err) {
         error.InvalidXml => {
             std.log.err("invalid vulkan registry - invalid xml", .{});
             std.log.err("please check that the correct vk.xml file is passed", .{});
@@ -129,9 +133,21 @@ pub fn main() !void {
         error.OutOfMemory => @panic("oom"),
     };
 
-    out_buffer.append(0) catch @panic("oom");
+    const out_buffer = map.get("root.zig") orelse @panic("oom");
+    const src = std.mem.concatWithSentinel(std.heap.page_allocator, u8, &.{out_buffer}, 0) catch @panic("oom");
+    defer std.heap.page_allocator.free(src);
+    try writeBuffer(allocator, debug, cwd, out_path, src);
+}
 
-    const src = out_buffer.items[0 .. out_buffer.items.len - 1 :0];
+fn writeBuffer(
+    allocator: std.mem.Allocator,
+    debug: bool,
+    cwd: std.fs.Dir,
+    out_path: []const u8,
+    src: [:0]const u8,
+) !void {
+    std.log.debug("{s}", .{out_path});
+
     const tree = std.zig.Ast.parse(allocator, src, .zig) catch |err| switch (err) {
         error.OutOfMemory => @panic("oom"),
     };
