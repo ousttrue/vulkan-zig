@@ -6,7 +6,9 @@ const mem = std.mem;
 const Allocator = mem.Allocator;
 const CaseStyle = id_render.CaseStyle;
 
-const preamble =
+const preamble = @embedFile("preamble.zig");
+
+const prelude =
     \\// This file is generated from the Khronos Vulkan XML API registry by vulkan-zig.
     \\
     \\const std = @import("std");
@@ -15,71 +17,10 @@ const preamble =
     \\const vk = @This();
     \\const Allocator = std.mem.Allocator;
     \\
-    \\pub const vulkan_call_conv: std.builtin.CallingConvention = if (builtin.os.tag == .windows and builtin.cpu.arch == .x86)
-    \\        .Stdcall
-    \\    else if (builtin.abi == .android and (builtin.cpu.arch.isArm() or builtin.cpu.arch.isThumb()) and std.Target.arm.featureSetHas(builtin.cpu.features, .has_v7) and builtin.cpu.arch.ptrBitWidth() == 32)
-    \\        // On Android 32-bit ARM targets, Vulkan functions use the "hardfloat"
-    \\        // calling convention, i.e. float parameters are passed in registers. This
-    \\        // is true even if the rest of the application passes floats on the stack,
-    \\        // as it does by default when compiling for the armeabi-v7a NDK ABI.
-    \\        .AAPCSVFP
-    \\    else
-    \\        .C;
-    // Note: Keep in sync with flag_functions
-    \\pub fn FlagsMixin(comptime FlagsType: type) type {
-    \\    return struct {
-    \\        pub const IntType = @typeInfo(FlagsType).@"struct".backing_integer.?;
-    \\        pub fn toInt(self: FlagsType) IntType {
-    \\            return @bitCast(self);
-    \\        }
-    \\        pub fn fromInt(flags: IntType) FlagsType {
-    \\            return @bitCast(flags);
-    \\        }
-    \\        pub fn merge(lhs: FlagsType, rhs: FlagsType) FlagsType {
-    \\            return fromInt(toInt(lhs) | toInt(rhs));
-    \\        }
-    \\        pub fn intersect(lhs: FlagsType, rhs: FlagsType) FlagsType {
-    \\            return fromInt(toInt(lhs) & toInt(rhs));
-    \\        }
-    \\        pub fn complement(self: FlagsType) FlagsType {
-    \\            return fromInt(~toInt(self));
-    \\        }
-    \\        pub fn subtract(lhs: FlagsType, rhs: FlagsType) FlagsType {
-    \\            return fromInt(toInt(lhs) & toInt(rhs.complement()));
-    \\        }
-    \\        pub fn contains(lhs: FlagsType, rhs: FlagsType) bool {
-    \\            return toInt(intersect(lhs, rhs)) == toInt(rhs);
-    \\        }
-    \\    };
-    \\}
-    // Note: Keep in sync with flag_functions
-    \\fn FlagFormatMixin(comptime FlagsType: type) type {
-    \\    return struct {
-    \\        pub fn format(
-    \\            self: FlagsType,
-    \\            comptime _: []const u8,
-    \\            _: std.fmt.FormatOptions,
-    \\            writer: anytype,
-    \\        ) !void {
-    \\            try writer.writeAll(@typeName(FlagsType) ++ "{");
-    \\            var first = true;
-    \\            @setEvalBranchQuota(100_000);
-    \\            inline for (comptime std.meta.fieldNames(FlagsType)) |name| {
-    \\                if (name[0] == '_') continue;
-    \\                if (@field(self, name)) {
-    \\                    if (first) {
-    \\                        try writer.writeAll(" ." ++ name);
-    \\                        first = false;
-    \\                    } else {
-    \\                        try writer.writeAll(", ." ++ name);
-    \\                    }
-    \\                }
-    \\            }
-    \\            if (!first) try writer.writeAll(" ");
-    \\            try writer.writeAll("}");
-    \\        }
-    \\    };
-    \\}
+    \\
+;
+
+const const_prelude =
     \\pub const Version = packed struct(u32) {
     \\    patch: u12,
     \\    minor: u10,
@@ -548,7 +489,7 @@ fn classifyCommandDispatch(name: []const u8, command: reg.Command) CommandDispat
 
 fn renderApiConstant(writer: anytype, api_constant: reg.ApiConstant) !void {
     try writer.writeAll("pub const ");
-    try renderName(writer, api_constant.name);
+    try renderName(writer, false, api_constant.name);
     try writer.writeAll(" = ");
 
     switch (api_constant.value) {
@@ -590,7 +531,7 @@ fn renderApiConstantExpr(writer: anytype, expr: []const u8) !void {
                 continue;
             },
             .id => {
-                try renderName(writer, tok.text);
+                try renderName(writer, false, tok.text);
                 continue;
             },
             .int => {},
@@ -630,49 +571,63 @@ fn renderApiConstantExpr(writer: anytype, expr: []const u8) !void {
     }
 }
 
-fn renderTypeInfo(writer: std.ArrayList(u8).Writer, type_info: reg.TypeInfo) RenderTypeInfoError!void {
+fn renderTypeInfo(
+    writer: std.ArrayList(u8).Writer,
+    import_decl: bool,
+    type_info: reg.TypeInfo,
+) RenderTypeInfoError!void {
     switch (type_info) {
-        .name => |name| try renderName(writer, name),
-        .command_ptr => |command_ptr| try renderCommandPtr(writer, command_ptr, true),
-        .pointer => |pointer| try renderPointer(writer, pointer),
-        .array => |array| try renderArray(writer, array),
+        .name => |name| try renderName(writer, import_decl, name),
+        .command_ptr => |command_ptr| try renderCommandPtr(writer, import_decl, command_ptr, true),
+        .pointer => |pointer| try renderPointer(writer, import_decl, pointer),
+        .array => |array| try renderArray(writer, import_decl, array),
     }
 }
 
-fn renderName(writer: std.ArrayList(u8).Writer, name: []const u8) !void {
+fn renderName(
+    writer: std.ArrayList(u8).Writer,
+    import_decl: bool,
+    name: []const u8,
+) !void {
     if (builtin_types.get(name)) |zig_name| {
         try writer.writeAll(zig_name);
         return;
-    } else if (try extractBitflagName(name)) |bitflag_name| {
+    }
+
+    if (import_decl) {
+        try writer.writeAll("decl.");
+    }
+
+    if (try extractBitflagName(name)) |bitflag_name| {
         try writeIdentifierFmt(writer, "{s}Flags{s}{s}", .{
             trimVkNamespace(bitflag_name.base_name),
             @as([]const u8, if (bitflag_name.revision) |revision| revision else ""),
             @as([]const u8, if (bitflag_name.tag) |tag| tag else ""),
         });
-        return;
     } else if (mem.startsWith(u8, name, "vk")) {
         // Function type, always render with the exact same text for linking purposes.
         try writeIdentifier(writer, name);
-        return;
     } else if (mem.startsWith(u8, name, "Vk")) {
         // Type, strip namespace and write, as they are alreay in title case.
         try writeIdentifier(writer, name[2..]);
-        return;
     } else if (mem.startsWith(u8, name, "PFN_vk")) {
         // Function pointer type, strip off the PFN_vk part and replace it with Pfn. Note that
         // this function is only called to render the typedeffed function pointers like vkVoidFunction
         try writeIdentifierFmt(writer, "Pfn{s}", .{name[6..]});
-        return;
     } else if (mem.startsWith(u8, name, "VK_")) {
         // Constants
         try writeIdentifier(writer, name[3..]);
-        return;
+    } else {
+        try writeIdentifier(writer, name);
     }
-
-    try writeIdentifier(writer, name);
 }
 
-fn renderCommandPtr(writer: std.ArrayList(u8).Writer, command_ptr: reg.Command, optional: bool) !void {
+fn renderCommandPtr(
+    writer: std.ArrayList(u8).Writer,
+    import_decl: bool,
+    command_ptr: reg.Command,
+    optional: bool,
+) !void {
     if (optional) {
         try writer.writeByte('?');
     }
@@ -691,21 +646,25 @@ fn renderCommandPtr(writer: std.ArrayList(u8).Writer, command_ptr: reg.Command, 
                     });
                     break :blk;
                 } else if (isFlags(param.param_type.name)) {
-                    try renderTypeInfo(writer, param.param_type);
+                    try renderTypeInfo(writer, import_decl, param.param_type);
                     break :blk;
                 }
             }
 
-            try renderTypeInfo(writer, param.param_type);
+            try renderTypeInfo(writer, import_decl, param.param_type);
         }
 
         try writer.writeAll(", ");
     }
     try writer.writeAll(") callconv(vulkan_call_conv)");
-    try renderTypeInfo(writer, command_ptr.return_type.*);
+    try renderTypeInfo(writer, import_decl, command_ptr.return_type.*);
 }
 
-fn renderPointer(writer: anytype, pointer: reg.Pointer) !void {
+fn renderPointer(
+    writer: anytype,
+    import_decl: bool,
+    pointer: reg.Pointer,
+) !void {
     const child_is_void = pointer.child.* == .name and mem.eql(u8, pointer.child.name, "void");
 
     if (pointer.is_optional) {
@@ -726,18 +685,21 @@ fn renderPointer(writer: anytype, pointer: reg.Pointer) !void {
     if (child_is_void) {
         try writer.writeAll("anyopaque");
     } else {
-        try renderTypeInfo(writer, pointer.child.*);
+        try renderTypeInfo(writer, import_decl, pointer.child.*);
     }
 }
 
-fn renderArray(writer: anytype, array: reg.Array) !void {
+fn renderArray(writer: anytype, import_decl: bool, array: reg.Array) !void {
     try writer.writeByte('[');
     switch (array.size) {
         .int => |size| try writer.print("{}", .{size}),
-        .alias => |alias| try renderName(writer, alias),
+        .alias => |alias| {
+            try writer.writeAll("constant.");
+            try renderName(writer, import_decl, alias);
+        },
     }
     try writer.writeByte(']');
-    try renderTypeInfo(writer, array.child.*);
+    try renderTypeInfo(writer, import_decl, array.child.*);
 }
 
 fn renderDecl(self: *Self, writer: anytype, decl: reg.Declaration) !void {
@@ -935,9 +897,15 @@ fn renderSimpleBitContainer(writer: anytype, container: reg.Container) !bool {
     return true;
 }
 
-fn renderContainer(self: *Self, writer: anytype, name: []const u8, container: reg.Container) !void {
+fn renderContainer(
+    self: *Self,
+    writer: anytype,
+    name: []const u8,
+    container: reg.Container,
+) !void {
+    const import_decl = false;
     try writer.writeAll("pub const ");
-    try renderName(writer, name);
+    try renderName(writer, import_decl, name);
     try writer.writeAll(" = ");
 
     if (try renderSimpleBitContainer(writer, container)) {
@@ -969,11 +937,11 @@ fn renderContainer(self: *Self, writer: anytype, name: []const u8, container: re
             try writer.print(" u{},", .{bits});
             if (field.field_type != .name or builtin_types.get(field.field_type.name) == null) {
                 try writer.writeAll("// ");
-                try renderTypeInfo(writer, field.field_type);
+                try renderTypeInfo(writer, import_decl, field.field_type);
                 try writer.writeByte('\n');
             }
         } else {
-            try renderTypeInfo(writer, field.field_type);
+            try renderTypeInfo(writer, import_decl, field.field_type);
             if (!container.is_union) {
                 try renderContainerDefaultField(self, writer, name, container, field);
             }
@@ -1055,7 +1023,7 @@ fn renderEnumeration(writer: anytype, name: []const u8, enumeration: reg.Enum) !
     }
 
     try writer.writeAll("pub const ");
-    try renderName(writer, name);
+    try renderName(writer, false, name);
     try writer.writeAll(" = enum(i32) {");
 
     for (enumeration.fields) |field| {
@@ -1080,7 +1048,7 @@ fn renderEnumeration(writer: anytype, name: []const u8, enumeration: reg.Enum) !
         try writer.writeAll("pub const ");
         try renderEnumFieldName(writer, name, field.name);
         try writer.writeAll(" = ");
-        try renderName(writer, name);
+        try renderName(writer, false, name);
         try writer.writeByte('.');
         try renderEnumFieldName(writer, name, field.value.alias.name);
         try writer.writeAll(";\n");
@@ -1099,7 +1067,7 @@ fn bitmaskFlagsType(bitwidth: u8) ![]const u8 {
 
 fn renderBitmaskBits(writer: anytype, name: []const u8, bits: reg.Enum) !void {
     try writer.writeAll("pub const ");
-    try renderName(writer, name);
+    try renderName(writer, false, name);
     const flags_type = try bitmaskFlagsType(bits.bitwidth);
     try writer.print(" = packed struct({s}) {{", .{flags_type});
 
@@ -1138,7 +1106,7 @@ fn renderBitmask(writer: std.ArrayList(u8).Writer, name: []const u8, bitmask: re
         const flags_type = try bitmaskFlagsType(bitmask.bitwidth);
 
         try writer.writeAll("pub const ");
-        try renderName(writer, name);
+        try renderName(writer, false, name);
         try writer.print(
             \\ = packed struct {{
             \\_reserved_bits: {s} = 0,
@@ -1158,11 +1126,11 @@ fn renderFlagFunctions(
     try writer.writeAll("\n");
     for (functions) |function| {
         try writer.print("pub const {s} = {s}(", .{ function, mixin });
-        try renderName(writer, name);
+        try renderName(writer, false, name);
         try writer.print("{s}).{s};\n", .{ name_suffix orelse "", function });
     }
     try writer.writeAll("pub const format = FlagFormatMixin(");
-    try renderName(writer, name);
+    try renderName(writer, false, name);
     try writer.print("{s}).format;\n", .{name_suffix orelse ""});
 }
 
@@ -1170,7 +1138,7 @@ fn renderHandle(writer: std.ArrayList(u8).Writer, name: []const u8, handle: reg.
     const backing_type: []const u8 = if (handle.is_dispatchable) "usize" else "u64";
 
     try writer.writeAll("pub const ");
-    try renderName(writer, name);
+    try renderName(writer, false, name);
     try writer.print(" = enum({s}) {{null_handle = 0, _}};\n", .{backing_type});
 }
 
@@ -1183,15 +1151,15 @@ fn renderAlias(writer: std.ArrayList(u8).Writer, name: []const u8, alias: reg.Al
     }
 
     try writer.writeAll("pub const ");
-    try renderName(writer, name);
+    try renderName(writer, false, name);
     try writer.writeAll(" = ");
-    try renderName(writer, alias.name);
+    try renderName(writer, false, alias.name);
     try writer.writeAll(";\n");
 }
 
 fn renderExternal(writer: std.ArrayList(u8).Writer, name: []const u8) !void {
     try writer.writeAll("pub const ");
-    try renderName(writer, name);
+    try renderName(writer, false, name);
     try writer.writeAll(" = opaque {};\n");
 }
 
@@ -1217,10 +1185,11 @@ fn renderForeign(writer: std.ArrayList(u8).Writer, name: []const u8, foreign: re
 }
 
 fn renderTypedef(writer: std.ArrayList(u8).Writer, name: []const u8, type_info: reg.TypeInfo) !void {
+    const import_decl = false;
     try writer.writeAll("pub const ");
-    try renderName(writer, name);
+    try renderName(writer, import_decl, name);
     try writer.writeAll(" = ");
-    try renderTypeInfo(writer, type_info);
+    try renderTypeInfo(writer, import_decl, type_info);
     try writer.writeAll(";\n");
 }
 
@@ -1235,7 +1204,7 @@ fn renderCommandPtrs(self: *Self, writer: anytype) !void {
                 try writer.writeAll("pub const ");
                 try renderCommandPtrName(writer, name);
                 try writer.writeAll(" = ");
-                try renderCommandPtr(writer, decl_type.command, false);
+                try renderCommandPtr(writer, false, decl_type.command, false);
                 try writer.writeAll(";\n");
             },
             .alias => |alias| if (alias.target == .other_command) {
@@ -1289,7 +1258,7 @@ fn renderExtensionInfo(self: *Self, writer: std.ArrayList(u8).Writer) !void {
             .int => |version| try writer.print("makeApiVersion(0, {}, 0, 0)", .{version}),
             // This should be the same as in self.renderApiConstant.
             // We assume that this is already a vk.Version type.
-            .alias => |alias| try renderName(writer, alias),
+            .alias => |alias| try renderName(writer, false, alias),
             .unknown => try writer.writeAll("makeApiVersion(0, 0, 0, 0)"),
         }
         try writer.writeAll(",};\n");
@@ -1321,7 +1290,7 @@ fn renderDispatchTable(self: *Self, writer: anytype, dispatch_type: CommandDispa
         }
 
         try writeIdentifier(writer, name);
-        try writer.writeAll(": ?");
+        try writer.writeAll(": ?decl.");
         try renderCommandPtrName(writer, name);
         try writer.writeAll(" = null,\n");
     }
@@ -1330,7 +1299,9 @@ fn renderDispatchTable(self: *Self, writer: anytype, dispatch_type: CommandDispa
 }
 
 fn renderWrappers(self: *Self, writer: anytype) !void {
+    try writer.writeAll("const Result = decl.Result;\n");
     try writer.writeAll(command_flags_mixin);
+
     try renderWrappersOfDispatchType(self, writer, .base);
     try renderWrappersOfDispatchType(self, writer, .instance);
     try renderWrappersOfDispatchType(self, writer, .device);
@@ -1340,7 +1311,7 @@ fn renderWrappersOfDispatchType(self: *Self, writer: anytype, dispatch_type: Com
     const name = dispatch_type.name();
 
     try writer.print(
-        \\pub const {0s}Wrapper = {0s}WrapperWithCustomDispatch({0s}Dispatch);
+        \\pub const {0s}Wrapper = {0s}WrapperWithCustomDispatch(dispatch.{0s}Dispatch);
         \\pub fn {0s}WrapperWithCustomDispatch(DispatchType: type) type {{
         \\    return struct {{
         \\        const Self = @This();
@@ -1380,12 +1351,12 @@ fn renderWrappersOfDispatchType(self: *Self, writer: anytype, dispatch_type: Com
 fn renderWrapperLoader(writer: std.ArrayList(u8).Writer, dispatch_type: CommandDispatchType) !void {
     const params = switch (dispatch_type) {
         .base => "loader: anytype",
-        .instance => "instance: Instance, loader: anytype",
-        .device => "device: Device, loader: anytype",
+        .instance => "instance: decl.Instance, loader: anytype",
+        .device => "device: decl.Device, loader: anytype",
     };
 
     const loader_first_arg = switch (dispatch_type) {
-        .base => "Instance.null_handle",
+        .base => "decl.Instance.null_handle",
         .instance => "instance",
         .device => "device",
     };
@@ -1421,19 +1392,19 @@ fn renderProxy(
     const loader_name = dispatch_type.name();
 
     try writer.print(
-        \\pub const {0s}Proxy = {0s}ProxyWithCustomDispatch({1s}Dispatch);
+        \\pub const {0s}Proxy = {0s}ProxyWithCustomDispatch(dispatch.{1s}Dispatch);
         \\pub fn {0s}ProxyWithCustomDispatch(DispatchType: type) type {{
         \\    return struct {{
         \\        const Self = @This();
-        \\        pub const Wrapper = {1s}WrapperWithCustomDispatch(DispatchType);
+        \\        pub const Wrapper = @import("wrapper.zig").{1s}WrapperWithCustomDispatch(DispatchType);
         \\
-        \\        handle: {0s},
+        \\        handle: decl.{0s},
         // Note: This is a pointer because in the past there were some performance
         // issues with putting an object and vtable in the same structure. This also
         // affected std.mem.Allocator, which is why its like that too.
         \\    wrapper: *const Wrapper,
         \\
-        \\    pub fn init(handle: {0s}, wrapper: *const Wrapper) Self {{
+        \\    pub fn init(handle: decl.{0s}, wrapper: *const Wrapper) Self {{
         \\        return .{{
         \\            .handle = handle,
         \\            .wrapper = wrapper,
@@ -1638,10 +1609,10 @@ fn renderWrapperName(
     try writeIdentifierWithCase(writer, .camel, trimmed_name);
 }
 
-fn renderWrapperParam(writer: anytype, param: reg.Command.Param) !void {
+fn renderWrapperParam(writer: anytype, param: reg.Command.Param, import_decl: bool) !void {
     try writeIdentifierWithCase(writer, .snake, param.name);
     try writer.writeAll(": ");
-    try renderTypeInfo(writer, param.param_type);
+    try renderTypeInfo(writer, import_decl, param.param_type);
     try writer.writeAll(", ");
 }
 
@@ -1654,6 +1625,7 @@ fn renderWrapperPrototype(
     dispatch_handle: []const u8,
     kind: WrapperKind,
 ) !void {
+    const import_decl = true;
     try writer.writeAll("pub fn ");
     try renderWrapperName(writer, name, dispatch_handle, kind);
     try writer.writeAll("(self: Self, ");
@@ -1670,7 +1642,7 @@ fn renderWrapperPrototype(
             continue;
         }
 
-        try renderWrapperParam(writer, param);
+        try renderWrapperParam(writer, param, import_decl);
     }
 
     try writer.writeAll(") ");
@@ -1682,7 +1654,7 @@ fn renderWrapperPrototype(
     }
 
     if (returns.len == 1) {
-        try renderTypeInfo(writer, returns[0].return_value_type);
+        try renderTypeInfo(writer, import_decl, returns[0].return_value_type);
     } else if (returns.len > 1) {
         try renderReturnStructName(writer, name);
     } else {
@@ -1777,19 +1749,21 @@ fn renderReturnStruct(
     command_name: []const u8,
     returns: []const ReturnValue,
 ) !void {
+    const import_decl = true;
     try writer.writeAll("pub const ");
     try renderReturnStructName(writer, command_name);
     try writer.writeAll(" = struct {\n");
     for (returns) |ret| {
         try writeIdentifierWithCase(writer, .snake, ret.name);
         try writer.writeAll(": ");
-        try renderTypeInfo(writer, ret.return_value_type);
+        try renderTypeInfo(writer, import_decl, ret.return_value_type);
         try writer.writeAll(", ");
     }
     try writer.writeAll("};\n");
 }
 
 fn renderWrapper(self: *Self, writer: anytype, name: []const u8, command: reg.Command) !void {
+    const import_decl = true;
     const returns_vk_result = command.return_type.* == .name and mem.eql(u8, command.return_type.name, "VkResult");
     const returns_void = command.return_type.* == .name and mem.eql(u8, command.return_type.name, "void");
 
@@ -1839,7 +1813,7 @@ fn renderWrapper(self: *Self, writer: anytype, name: []const u8, command: reg.Co
         try writer.writeAll("var ");
         try writeIdentifierWithCase(writer, .snake, return_var_name);
         try writer.writeAll(": ");
-        try renderTypeInfo(writer, returns[0].return_value_type);
+        try renderTypeInfo(writer, import_decl, returns[0].return_value_type);
         try writer.writeAll(" = undefined;\n");
     } else if (returns.len > 1) {
         try writer.writeAll("var return_values: ");
@@ -1883,6 +1857,7 @@ fn renderAllocWrapperPrototype(
     dispatch_handle: []const u8,
     kind: WrapperKind,
 ) !void {
+    const import_decl = true;
     try writer.writeAll("pub fn ");
     try renderWrapperName(writer, name, "", .wrapper);
     try writer.writeAll("(self: Self, ");
@@ -1892,7 +1867,7 @@ fn renderAllocWrapperPrototype(
         if (kind == .proxy and class == .dispatch_handle and mem.eql(u8, param.param_type.name, dispatch_handle)) {
             continue;
         }
-        try renderWrapperParam(writer, param);
+        try renderWrapperParam(writer, param, true);
     }
     try writer.writeAll("allocator: Allocator,) ");
 
@@ -1903,7 +1878,7 @@ fn renderAllocWrapperPrototype(
     }
 
     try writer.writeAll("![]");
-    try renderTypeInfo(writer, data_type);
+    try renderTypeInfo(writer, import_decl, data_type);
 }
 
 fn renderWrapperAlloc(
@@ -1912,6 +1887,7 @@ fn renderWrapperAlloc(
     wrapped_name: []const u8,
     command: reg.Command,
 ) !void {
+    const import_decl = true;
     const returns_vk_result = command.return_type.* == .name and mem.eql(u8, command.return_type.name, "VkResult");
 
     const name = try makeAllocWrapperName(self, wrapped_name);
@@ -1939,7 +1915,7 @@ fn renderWrapperAlloc(
 
     if (returns_vk_result) {
         try writer.writeAll("var data: []");
-        try renderTypeInfo(writer, data_type);
+        try renderTypeInfo(writer, import_decl, data_type);
         try writer.writeAll(
             \\ = &.{};
             \\errdefer allocator.free(data);
@@ -1965,7 +1941,7 @@ fn renderWrapperAlloc(
         );
     } else {
         try writer.writeAll("const data = try allocator.alloc(");
-        try renderTypeInfo(writer, data_type);
+        try renderTypeInfo(writer, import_decl, data_type);
         try writer.writeAll(
             \\, count);
             \\errdefer allocator.free(data);
@@ -2036,6 +2012,60 @@ fn renderResultAsErrorName(writer: anytype, name: []const u8) !void {
     }
 }
 
+fn renderDecls(self: *Self, writer: anytype) !void {
+    try writer.writeAll(preamble);
+    for (self.decls_by_name.keys(), self.decls_by_name.values()) |name, decl_type| {
+        try renderDecl(self, writer, .{
+            .name = name,
+            .decl_type = decl_type,
+        });
+    }
+
+    try renderCommandPtrs(self, writer);
+}
+
+fn renderConstants(self: *Self, writer: anytype) !void {
+    try writer.writeAll(const_prelude);
+    for (self.registry.api_constants) |api_constant| {
+        try renderApiConstant(writer, api_constant);
+    }
+
+    try renderFeatureInfo(self, writer);
+    try renderExtensionInfo(self, writer);
+}
+
+fn renderPreamble(_: *Self, writer: anytype) !void {
+    try writer.writeAll(preamble);
+}
+
+fn putWriter(
+    allocator: std.mem.Allocator,
+    render_func: anytype,
+    imports: []const []const u8,
+    self: *Self,
+    map: *std.BufMap,
+    file_name: []const u8,
+) !void {
+    var out_buffer = std.ArrayList(u8).init(allocator);
+    const writer = out_buffer.writer();
+    try writer.writeAll(prelude);
+
+    for (imports) |import| {
+        try writer.print("const {s} = @import(\"{s}.zig\");\n", .{ import, import });
+    }
+    if (imports.len > 0) {
+        try writer.writeAll("\n");
+    }
+
+    try render_func(self, writer);
+    try map.put(file_name, out_buffer.items);
+}
+
+fn renderRoot(self: *Self, writer: anytype) !void {
+    try writer.writeAll(@embedFile("root.zig"));
+    try writer.print("pub const have_vulkan_video = {};\n", .{self.have_video});
+}
+
 pub fn render(
     allocator: Allocator,
     registry: *const reg.Registry,
@@ -2050,31 +2080,10 @@ pub fn render(
     var self = try Self.init(local_allocator, registry, have_video);
     defer self.deinit();
 
-    var out_buffer = std.ArrayList(u8).init(local_allocator);
-    const writer = out_buffer.writer();
-
-    try writer.writeAll(preamble);
-
-    try writer.print("pub const have_vulkan_video = {};\n", .{self.have_video});
-
-    for (self.registry.api_constants) |api_constant| {
-        try renderApiConstant(writer, api_constant);
-    }
-
-    for (self.decls_by_name.keys(), self.decls_by_name.values()) |name, decl_type| {
-        try renderDecl(&self, writer, .{
-            .name = name,
-            .decl_type = decl_type,
-        });
-    }
-
-    try renderCommandPtrs(&self, writer);
-    try renderFeatureInfo(&self, writer);
-    try renderExtensionInfo(&self, writer);
-    try renderDispatchTables(&self, writer);
-    try renderWrappers(&self, writer);
-    try renderProxies(&self, writer);
-
-    // var map = std.BufMap.init(allocator);
-    map.put(root_file_name, out_buffer.items) catch @panic("oom");
+    try putWriter(local_allocator, &renderRoot, &.{}, &self, map, root_file_name);
+    try putWriter(local_allocator, &renderConstants, &.{}, &self, map, "constant.zig");
+    try putWriter(local_allocator, &renderDecls, &.{}, &self, map, "decl.zig");
+    try putWriter(local_allocator, &renderDispatchTables, &.{"decl"}, &self, map, "dispatch.zig");
+    try putWriter(local_allocator, &renderWrappers, &.{ "decl", "dispatch" }, &self, map, "wrapper.zig");
+    try putWriter(local_allocator, &renderProxies, &.{ "decl", "dispatch" }, &self, map, "proxy.zig");
 }

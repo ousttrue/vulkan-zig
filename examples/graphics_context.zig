@@ -1,9 +1,10 @@
 const std = @import("std");
-const vk = @import("vulkan");
+const vulkan = @import("vulkan");
+const vk = vulkan.decl;
 const c = @import("c.zig");
 const Allocator = std.mem.Allocator;
 
-const required_device_extensions = [_][*:0]const u8{vk.extensions.khr_swapchain.name};
+const required_device_extensions = [_][*:0]const u8{vulkan.constant.extensions.khr_swapchain.name};
 
 /// There are 3 levels of bindings in vulkan-zig:
 /// - The Dispatch types (vk.BaseDispatch, vk.InstanceDispatch, vk.DeviceDispatch)
@@ -20,15 +21,15 @@ const required_device_extensions = [_][*:0]const u8{vk.extensions.khr_swapchain.
 ///   and object pointer in the same struct leads to missed optimizations. If the wrapper
 ///   member is a pointer, LLVM will try to optimize it as any other vtable.
 /// The wrappers contain
-const BaseWrapper = vk.BaseWrapper;
-const InstanceWrapper = vk.InstanceWrapper;
-const DeviceWrapper = vk.DeviceWrapper;
+const BaseWrapper = vulkan.BaseWrapper;
+const InstanceWrapper = vulkan.InstanceWrapper;
+const DeviceWrapper = vulkan.DeviceWrapper;
 
-const Instance = vk.InstanceProxy;
-const Device = vk.DeviceProxy;
+const Instance = vulkan.InstanceProxy;
+const Device = vulkan.DeviceProxy;
 
 pub const GraphicsContext = struct {
-    pub const CommandBuffer = vk.CommandBufferProxy;
+    pub const CommandBuffer = vulkan.CommandBufferProxy;
 
     allocator: Allocator,
 
@@ -63,10 +64,10 @@ pub const GraphicsContext = struct {
         const instance = try self.vkb.createInstance(&.{
             .p_application_info = &.{
                 .p_application_name = app_name,
-                .application_version = @bitCast(vk.makeApiVersion(0, 0, 0, 0)),
+                .application_version = @bitCast(vulkan.constant.makeApiVersion(0, 0, 0, 0)),
                 .p_engine_name = app_name,
-                .engine_version = @bitCast(vk.makeApiVersion(0, 0, 0, 0)),
-                .api_version = @bitCast(vk.API_VERSION_1_2),
+                .engine_version = @bitCast(vulkan.constant.makeApiVersion(0, 0, 0, 0)),
+                .api_version = @bitCast(vulkan.constant.API_VERSION_1_2),
             },
             .enabled_extension_count = @intCast(extension_names.items.len),
             .pp_enabled_extension_names = extension_names.items.ptr,
@@ -239,7 +240,12 @@ fn checkSuitable(
     return null;
 }
 
-fn allocateQueues(instance: Instance, pdev: vk.PhysicalDevice, allocator: Allocator, surface: vk.SurfaceKHR) !?QueueAllocation {
+fn allocateQueues(
+    instance: Instance,
+    pdev: vk.PhysicalDevice,
+    allocator: Allocator,
+    surface: vk.SurfaceKHR,
+) !?QueueAllocation {
     const families = try instance.getPhysicalDeviceQueueFamilyPropertiesAlloc(pdev, allocator);
     defer allocator.free(families);
 
@@ -253,7 +259,9 @@ fn allocateQueues(instance: Instance, pdev: vk.PhysicalDevice, allocator: Alloca
             graphics_family = family;
         }
 
-        if (present_family == null and (try instance.getPhysicalDeviceSurfaceSupportKHR(pdev, family, surface)) == vk.TRUE) {
+        if (present_family == null and
+            (try instance.getPhysicalDeviceSurfaceSupportKHR(pdev, family, surface)) == 1)
+        {
             present_family = family;
         }
     }
@@ -268,7 +276,11 @@ fn allocateQueues(instance: Instance, pdev: vk.PhysicalDevice, allocator: Alloca
     return null;
 }
 
-fn checkSurfaceSupport(instance: Instance, pdev: vk.PhysicalDevice, surface: vk.SurfaceKHR) !bool {
+fn checkSurfaceSupport(
+    instance: Instance,
+    pdev: vk.PhysicalDevice,
+    surface: vk.SurfaceKHR,
+) !bool {
     var format_count: u32 = undefined;
     _ = try instance.getPhysicalDeviceSurfaceFormatsKHR(pdev, surface, &format_count, null);
 

@@ -3,7 +3,7 @@ const c = @cImport({
     @cInclude("GLFW/glfw3.h");
 });
 
-const vk = @import("vulkan");
+const vk = @import("vulkan").decl;
 
 // Re-export the GLFW things that we need
 pub const GLFW_TRUE = c.GLFW_TRUE;
