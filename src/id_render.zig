@@ -52,7 +52,7 @@ pub fn isZigPrimitiveType(name: []const u8) bool {
     return false;
 }
 
-pub fn writeIdentifier(writer: anytype, id: []const u8) !void {
+pub fn writeIdentifier(writer: std.ArrayList(u8).Writer, id: []const u8) !void {
     // https://github.com/ziglang/zig/issues/2897
     if (isZigPrimitiveType(id)) {
         try writer.print("@\"{}\"", .{std.zig.fmtEscapes(id)});
@@ -193,13 +193,13 @@ fn renderCamel(title: bool, id: []const u8, tag: ?[]const u8) !void {
     }
 }
 
-pub fn renderFmt(out: anytype, comptime fmt: []const u8, args: anytype) !void {
+pub fn renderFmt(out: std.ArrayList(u8).Writer, comptime fmt: []const u8, args: anytype) !void {
     _text_cache.items.len = 0;
     try std.fmt.format(_text_cache.writer(), fmt, args);
     try writeIdentifier(out, _text_cache.items);
 }
 
-pub fn renderWithCase(out: anytype, case_style: CaseStyle, id: []const u8) !void {
+pub fn renderWithCase(out: std.ArrayList(u8).Writer, case_style: CaseStyle, id: []const u8) !void {
     const tag = getAuthorTag(id);
     // The trailing underscore doesn't need to be removed here as its removed by the SegmentIterator.
     const adjusted_id = if (tag) |name| id[0 .. id.len - name.len] else id;
