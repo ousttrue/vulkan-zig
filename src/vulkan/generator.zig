@@ -192,8 +192,8 @@ pub const Generator = struct {
         self.registry.decls.len = i;
     }
 
-    fn render(self: *Generator, map: *std.BufMap, root_file_name: []const u8) !void {
-        try renderRegistry(self.arena.allocator(), &self.registry, self.have_video, map, root_file_name);
+    fn render(self: *Generator, map: *std.BufMap, module_name: []const u8) !void {
+        try renderRegistry(self.arena.allocator(), &self.registry, self.have_video, map, module_name);
     }
 };
 
@@ -211,7 +211,7 @@ pub fn generate(
     api: Api,
     spec_xml: []const u8,
     maybe_video_spec_xml: ?[]const u8,
-    root_file_name: []const u8,
+    module_name: []const u8,
 ) !void {
     const spec = xml.parse(allocator, spec_xml) catch |err| switch (err) {
         error.InvalidDocument,
@@ -267,7 +267,7 @@ pub fn generate(
 
     try gen.mergeEnumFields();
     try gen.fixupBitFlags();
-    gen.render(map, root_file_name) catch |err| switch (err) {
+    gen.render(map, module_name) catch |err| switch (err) {
         error.InvalidApiConstant,
         error.InvalidConstantExpr,
         error.InvalidRegistry,

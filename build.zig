@@ -31,14 +31,14 @@ pub fn build(b: *std.Build) void {
 
         vk_generate_cmd.addFileArg(registry);
 
-        const vk_zig = vk_generate_cmd.addOutputFileArg("vk.zig");
+        const vk_zig = vk_generate_cmd.addOutputDirectoryArg("vk");
         const vk_zig_module = b.addModule("vulkan-zig", .{
-            .root_source_file = vk_zig,
+            .root_source_file = vk_zig.path(b, "vk.zig"),
         });
 
         // Also install vk.zig, if passed.
         const vk_zig_install_step = b.addInstallDirectory(.{
-            .source_dir = vk_zig.dirname(),
+            .source_dir = vk_zig,
             .install_dir = .prefix,
             .install_subdir = "src",
         });

@@ -49,7 +49,7 @@ pub fn main() !void {
                 \\and the most recent LunarG Vulkan SDK version can be found at
                 \\$VULKAN_SDK/x86_64/share/vulkan/registry/vk.xml.
                 \\
-                \\Usage: {s} [options] <spec xml path> <output zig source>
+                \\Usage: {s} [options] <spec xml path> <output zig module dir>
                 \\Options:
                 \\-h --help        show this message and exit.
                 \\-a --api <api>   Generate API for 'vulkan' or 'vulkansc'. Defaults to 'vulkan'.
@@ -151,7 +151,7 @@ pub fn main() !void {
     }
 
     var it = map.iterator();
-    const out_dir = if (std.fs.path.dirname(out_path)) |dir| try std.fs.openDirAbsolute(dir, .{}) else cwd;
+    const out_dir = try std.fs.openDirAbsolute(out_path, .{});
     while (it.next()) |entry| {
         const src = try allocator.dupeZ(u8, entry.value_ptr.*);
         defer allocator.free(src);

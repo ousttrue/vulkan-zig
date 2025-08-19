@@ -2071,7 +2071,7 @@ pub fn render(
     registry: *const reg.Registry,
     have_video: bool,
     map: *std.BufMap,
-    root_file_name: []const u8,
+    module_name: []const u8,
 ) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -2080,7 +2080,14 @@ pub fn render(
     var self = try Self.init(local_allocator, registry, have_video);
     defer self.deinit();
 
-    try putWriter(local_allocator, &renderRoot, &.{}, &self, map, root_file_name);
+    try putWriter(
+        local_allocator,
+        &renderRoot,
+        &.{},
+        &self,
+        map,
+        try std.fmt.allocPrint(local_allocator, "{s}.zig", .{module_name}),
+    );
     try putWriter(local_allocator, &renderConstants, &.{}, &self, map, "constant.zig");
     try putWriter(local_allocator, &renderDecls, &.{}, &self, map, "decl.zig");
     try putWriter(local_allocator, &renderDispatchTables, &.{"decl"}, &self, map, "dispatch.zig");
